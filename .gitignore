@@ -1,0 +1,8 @@
+.env
+.env.owner
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.test-deps/
+before-*.zip

@@ -1,0 +1,11 @@
+# The worker shares the web framework and database driver versions with the API.
+fastapi==0.162.3
+starlette==1.10.0
+pydantic==2.14.3
+psycopg2-binary==2.9.13
+uvicorn[standard]==0.54.0
+numpy==2.3.5
+# Download of index series (python -m worker.index_returns): the World Bank
+# workbook is read with openpyxl, whose XML parsing defusedxml hardens.
+openpyxl==3.1.5
+defusedxml==0.7.1

@@ -1,0 +1,12 @@
+.env
+.env.owner
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+before-*.zip
+.test-deps
+.vscode
+.git
+tests
