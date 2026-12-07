@@ -73,7 +73,6 @@ def replace_owners(
     data: Annotated[list[OwnerShare], Body(min_length=1, max_length=100)],
     db: Session = Depends(get_db),
 ):
-    # Whole list at once: transfers and re-splits without an intermediate state.
     rows = replace_ownerships(
         db, AssetOwnership, AssetOwnership.asset_id, asset_id, data,
         lambda: get_owned_record(db, Asset, asset_id, lock=True),

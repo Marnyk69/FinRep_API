@@ -26,9 +26,9 @@ class IndexSeriesResponse(Schema):
     code: str
     name: str
     currency_code: CurrencyCode
-    source: str                       # where the series comes from and how its return is calculated
+    source: str
     licence: str
-    first_month: date | None          # stored history (null = not downloaded yet)
+    first_month: date | None
     last_month: date | None
     months: int
 
@@ -37,7 +37,7 @@ class ExcludedPart(Schema):
     """Part of a product left out of the simulation."""
     product_id: int
     title: str
-    subclass: str                     # "Class – Subclass", or "Nezařazeno" for missing weights
+    subclass: str
     value: Amount
     reason: Literal["no_series", "short_history"]
 
@@ -53,9 +53,9 @@ class ProjectionInfoResponse(Schema):
     client_name: str | None
     currency_code: CurrencyCode
     as_of_date: date
-    portfolio_value: Amount           # all products of the client
-    start_value: Amount               # the simulated part
-    covered_share: Amount             # start_value / portfolio_value
+    portfolio_value: Amount
+    start_value: Amount
+    covered_share: Amount
     excluded: list[ExcludedPart]
     horizon_months: int
     simulations: int
@@ -70,7 +70,7 @@ class ProjectionInfoResponse(Schema):
 
 
 class ProjectionPointResponse(Schema):
-    month_index: int                  # 0 = starting value
+    month_index: int
     value_date: date
     p10: Amount
     p50: Amount
@@ -78,13 +78,8 @@ class ProjectionPointResponse(Schema):
 
 
 class ProjectionResponse(Schema):
-    # null = the outlook has not been calculated yet
     info: ProjectionInfoResponse | None
-    # True = the portfolio, the proposed split or the index returns changed
-    # after the calculation and the recalculation did not succeed (see detail)
     stale: bool
-    # Why the outlook is missing or stale: the worker's reason (no index
-    # returns, no portfolio ...) or that the worker is not available.
     detail: str | None = None
     current: list[ProjectionPointResponse]
     target: list[ProjectionPointResponse]

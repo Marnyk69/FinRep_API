@@ -20,11 +20,6 @@ class DictionaryResponse(DictionaryCreate):
     created_at: datetime
 
 
-# How a flow of this type enters the return calculation (sql/calc.sql):
-# money in, money out, the final withdrawal (settlement of a sale, ends the
-# holding), income paid out, or not at all (e.g. a fee already deducted inside
-# the valuation). Required for a new type, so that no type is silently left
-# out of the calculation.
 FlowDirection = Literal["deposit", "withdrawal", "final_withdrawal", "income", "none"]
 
 
@@ -68,7 +63,7 @@ class ProductClassResponse(RegionResponse):
 
 class ProductSubclassUpdate(DictionaryUpdate):
     product_class_id: int | None = None
-    index_series: str | None = None          # code from GET /index-series; null = not simulated
+    index_series: str | None = None
 
 
 class ProductSubclassCreate(DictionaryCreate):

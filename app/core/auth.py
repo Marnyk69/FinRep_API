@@ -16,17 +16,10 @@ from app.models.authentication import UserCredential, UserSession
 
 load_dotenv()
 
-# A session ends after SESSION_MINUTES without a request. Every request in the
-# second half of that time extends it again, but never past SESSION_MAX_HOURS
-# since the login. Set SESSION_MAX_HOURS = 1 to get a fixed 60-minute session.
+# Idle timeout and maximum session length.
 SESSION_MINUTES = 60
 SESSION_MAX_HOURS = 12
-# The account is locked for LOCKOUT_MINUTES once the failures reach
-# MAX_FAILED_ATTEMPTS points. A wrong password is 1 point: anyone who knows
-# the e-mail can cause it, so the limit is lenient and a per-address limit
-# (app/core/ratelimit.py) stops a single source long before. A wrong
-# two-factor code is 4 points: it needs the correct password, and six digits
-# must not be guessable, so five wrong codes lock the account as before.
+# Account lockout.
 MAX_FAILED_ATTEMPTS = 20
 PASSWORD_FAILURE_POINTS = 1
 TOTP_FAILURE_POINTS = 4
@@ -64,7 +57,7 @@ def active_session_query(db):
 
 
 def token_is_active(token):
-    """Cheap check used before a large request body is accepted."""
+    """Quick token check before a large request body is read."""
     if not token or TOKEN_PATTERN.fullmatch(token) is None:
         return False
     with SessionLocal() as db:
@@ -74,7 +67,7 @@ def token_is_active(token):
 
 
 def extend_session(db, session_id):
-    """Sliding expiration, computed with the database clock. Returns the new expiry."""
+    """Extend the session; returns the new expiry."""
     expires_at = db.execute(text("""
         UPDATE public.user_sessions
         SET expires_at = LEAST(clock_timestamp() + make_interval(mins => :minutes),
@@ -100,7 +93,6 @@ def issue_session(db, user_id):
 
 
 def purge_sessions(db, user_id):
-    # Expired and revoked sessions are useless; keep the table from growing forever.
     db.query(UserSession).filter(
         UserSession.user_id == user_id,
         (UserSession.expires_at < func.clock_timestamp()) | UserSession.revoked_at.isnot(None),
@@ -108,14 +100,12 @@ def purge_sessions(db, user_id):
 
 
 def locked_credentials(db, user_id, check_session=False):
-    # Serialize password attempts and TOTP consumption across processes/requests.
     credentials = db.query(UserCredential).filter(
         UserCredential.user_id == user_id
     ).populate_existing().with_for_update().first()
     if credentials is None:
         raise unauthorized()
     if check_session:
-        # Recheck after acquiring the lock: 2FA/password may have changed while waiting.
         current = active_session_query(db).filter(
             UserSession.id == db.info["session_id"], UserSession.user_id == user_id
         ).first()
@@ -123,8 +113,6 @@ def locked_credentials(db, user_id, check_session=False):
             raise unauthorized()
     if credentials.locked_until is not None:
         if credentials.locked_until > utc_now():
-            # Same cost as a password check: the response time must not tell
-            # that the account exists and is locked.
             verify_password("x", DUMMY_PASSWORD_HASH)
             raise unauthorized()
         credentials.failed_attempts = 0
@@ -136,7 +124,6 @@ def fail_authentication(db, credentials, points=PASSWORD_FAILURE_POINTS):
     credentials.failed_attempts = min(credentials.failed_attempts + points, MAX_FAILED_ATTEMPTS)
     if credentials.failed_attempts >= MAX_FAILED_ATTEMPTS:
         credentials.locked_until = utc_now() + timedelta(minutes=LOCKOUT_MINUTES)
-    # Persist the failure even though get_db rolls back the subsequent HTTP error.
     db.commit()
     raise unauthorized()
 
@@ -159,7 +146,6 @@ def decrypt_totp_secret(credentials):
     try:
         return TOTP_CIPHER.decrypt(credentials.totp_secret_encrypted.encode("ascii")).decode("ascii")
     except (InvalidToken, ValueError, AttributeError, UnicodeError):
-        # Never fall back to password-only authentication on a key/configuration failure.
         raise HTTPException(503, "Two-factor verification is unavailable")
 
 

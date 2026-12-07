@@ -1,11 +1,4 @@
-"""Outlook of the client's portfolio: the index series the outlook uses, the
-split of subclasses proposed by the advisor (sim-allocation) and the simulated
-bands calculated by the worker.
-
-The API never calculates and never writes the outputs. It asks the worker to
-recalculate one client whenever the result would otherwise be out of date:
-after a change of the proposed split, and on reading when the outlook is
-missing or older than its inputs."""
+"""Portfolio outlook: index series, proposed split and simulated bands."""
 from decimal import Decimal
 from typing import Annotated
 
@@ -26,9 +19,8 @@ router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
 def recalculate(db, client_id):
-    """Ask the worker for a new outlook. Returns None, or the reason why it
-    could not be calculated; a failure never breaks the request that caused it."""
-    db.rollback()                 # do not hold a transaction open while the worker calculates
+    """Ask the worker for a new outlook; returns the reason when it fails."""
+    db.rollback()
     try:
         worker.request_projection(client_id)
     except HTTPException as exc:
@@ -39,7 +31,7 @@ def recalculate(db, client_id):
 # ------------------------------------------------------------- index series
 @router.get("/index-series", response_model=list[IndexSeriesResponse], tags=["Sim Allocation"])
 def list_index_series(db: Session = Depends(get_db)):
-    """Series a subclass can be simulated with: source, licence and stored history."""
+    """Index series with source, licence and stored history."""
     return db.query(
         IndexSeries.code, IndexSeries.name, IndexSeries.currency_code, IndexSeries.source, IndexSeries.licence,
         func.min(IndexReturn.month).label("first_month"), func.max(IndexReturn.month).label("last_month"),
@@ -77,10 +69,8 @@ def set_sim_allocation(
     data: Annotated[list[SimWeight], Body(min_length=1, max_length=100)],
     db: Session = Depends(get_db),
 ):
-    """Replace the whole proposed split (the weights must add up to exactly 1)
-    and have the outlook of the client recalculated. Only subclasses with an
-    index series can be proposed: the others cannot be simulated."""
-    get_client(db, client_id, lock=True)          # serializes concurrent saves of one client
+    """Replace the proposed split and recalculate the outlook."""
+    get_client(db, client_id, lock=True)
     weights = {}
     for item in data:
         if item.product_subclass_id in weights:
@@ -105,7 +95,7 @@ def set_sim_allocation(
         ) for subclass_id, weight in weights.items()
     ])
     db.commit()
-    recalculate(db, client_id)    # the split is saved either way; see `stale` of the outlook
+    recalculate(db, client_id)
     return sim_rows(db, client_id)
 
 
@@ -126,9 +116,7 @@ def delete_sim_allocation(client_id: int, db: Session = Depends(get_db)):
 # -------------------------------------------------------------------- outlook
 @router.get("/clients/{client_id}/reports/projection", response_model=ProjectionResponse, tags=["Reports"])
 def read_projection(client_id: int, db: Session = Depends(get_db)):
-    """The stored outlook. When it is missing or older than the portfolio
-    outputs or the proposed split, the worker is asked to recalculate first;
-    if that fails, the stored result is returned with `stale` and `detail`."""
+    """Stored outlook, recalculated first when missing or out of date."""
     client = get_client(db, client_id)
     result = reporting.get_projection(client_id, db)
     if client.is_active and (result["info"] is None or result["stale"]):

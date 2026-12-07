@@ -23,14 +23,7 @@ router = APIRouter(
 )
 
 def check_amounts(db, flows):
-    """`flows`: objects with flow_type_id and value (the state to be stored).
-
-    A flow whose type enters the calculation (flow_types.direction other than
-    'none', see sql/calc.sql) must be positive: the type gives the direction
-    and the calculation takes the absolute amount, so a negative or zero
-    amount would be counted differently from what was entered. The database
-    has the same rule (trigger flow_value_positive in sql/upgrade.sql).
-    """
+    """Flows entering the calculation must be positive."""
     if not flows:
         return
     directions = dict(
@@ -69,14 +62,10 @@ def create_flows(
 
     db.add_all(objs)
 
-    # Constraint violations are translated centrally (app/main.py): 409 or 422.
-    # The INSERT returns the generated ids and timestamps; the answer is built
-    # before the commit, so no row is read again one by one.
     db.flush()
     result = [AccountProductFlowResponse.model_validate(obj) for obj in objs]
     db.commit()
     return result
-
 
 
 @router.get(
@@ -88,7 +77,6 @@ def get_flows(account_product_id: int, page: Page = Depends(), db: Session = Dep
 
     query = db.query(AccountProductFlow).filter(AccountProductFlow.account_product_id == account_product_id)
     return paginate(query, page, AccountProductFlow.flow_date, AccountProductFlow.id)
-
 
 
 @router.get(
@@ -117,7 +105,6 @@ def get_flow(
     return obj
 
 
-
 @router.patch(
     "/{account_product_id}/flows",
     response_model=list[AccountProductFlowResponse]
@@ -132,7 +119,6 @@ def update_flows(
     if not data:
         raise HTTPException(400, "No data provided")
 
-    # One query for all rows instead of one per row.
     found = {
         obj.id: obj
         for obj in db.query(AccountProductFlow).filter(
@@ -162,7 +148,6 @@ def update_flows(
     result = [AccountProductFlowResponse.model_validate(obj) for obj in updated_objects]
     db.commit()
     return result
-
 
 
 @router.delete(

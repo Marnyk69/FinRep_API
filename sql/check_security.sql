@@ -1,5 +1,5 @@
--- Spustit jako vlastník DB před poskytnutím BI přístupu.
--- První dvě kontroly musí vrátit prázdný výsledek.
+-- Security checks; run as the database owner before granting BI access.
+-- Tables without RLS (must be empty).
 SELECT c.relname AS table_without_rls
 FROM pg_class c
 WHERE c.relnamespace = 'public'::regnamespace
@@ -11,7 +11,7 @@ FROM pg_class
 WHERE relnamespace = 'public'::regnamespace AND relkind IN ('v', 'm')
 ORDER BY 1;
 
--- Vlastnické vazby musí spojovat data stejného poradce (také u starších dat).
+-- Ownership links across advisors (must be empty).
 SELECT 'account_ownership' AS relation, o.account_id AS parent_id, o.client_id
 FROM public.account_ownership o
 JOIN public.accounts a ON a.id = o.account_id
@@ -30,20 +30,17 @@ JOIN public.liabilities a ON a.id = o.liability_id
 JOIN public.clients c ON c.id = o.client_id
 WHERE a.advisor_id <> c.advisor_id;
 
--- Přehled všech politik: zkontrolovat zejména starší povolující politiky.
+-- All policies.
 SELECT tablename, policyname, permissive, roles, cmd, qual, with_check
 FROM pg_policies WHERE schemaname = 'public'
 ORDER BY tablename, policyname;
 
--- Přihlašovací tabulky nesmí mít politiku pro poradce ani pro BI.
--- Očekáváno pouze backend_auth a api_only, obě s podmínkou session_user = app_backend.
+-- Policies on the login tables.
 SELECT tablename, policyname, cmd, qual, with_check
 FROM pg_policies
 WHERE schemaname = 'public' AND tablename IN ('user_credentials', 'user_sessions');
 
--- Přímý přístup (BI) smí číst jen výstupy rpt_*: každá jiná tabulka musí mít
--- restriktivní pravidlo api_only z upgrade.sql. Musí vrátit prázdný výsledek;
--- jinak spusťte znovu upgrade.sql.
+-- Tables visible to BI other than rpt_* (must be empty).
 SELECT c.relname AS table_visible_to_bi
 FROM pg_class c
 WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
@@ -54,15 +51,13 @@ WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
                     AND p.qual = '(SESSION_USER = ''app_backend''::name)')
 ORDER BY 1;
 
--- Pravidla vstupu, která stávající data porušují: upgrade.sql je nechal
--- NOT VALID (platí jen pro nové a měněné řádky). Po opravě dat znovu spustit
--- upgrade.sql; výsledek má být prázdný.
+-- Input rules not yet validated.
 SELECT c.conrelid::regclass AS relation, c.conname AS rule
 FROM pg_constraint c
 WHERE c.connamespace = 'public'::regnamespace AND NOT c.convalidated
 ORDER BY 1, 2;
 
--- Neočekávané SECURITY DEFINER rutiny vyžadují individuální kontrolu.
+-- SECURITY DEFINER routines.
 SELECT p.oid::regprocedure AS routine, r.rolname AS owner, p.proconfig
 FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner
 WHERE p.pronamespace = 'public'::regnamespace AND p.prosecdef
@@ -70,7 +65,7 @@ WHERE p.pronamespace = 'public'::regnamespace AND p.prosecdef
                         'clients_active_changed', 'refresh_my_reports', 'client_report_deleted',
                         'flow_type_direction_allowed');
 
--- Kontrola rolí používaných API/BI. Privilegované členství musí být prázdné.
+-- Roles used by the API and BI.
 SELECT r.rolname, r.rolsuper, r.rolbypassrls, r.rolcreaterole
 FROM pg_roles r
 WHERE r.rolname = 'app_backend'
@@ -85,11 +80,7 @@ WHERE (r.rolname = 'app_backend' OR r.rolname IN (SELECT db_role FROM public.use
             SELECT relowner FROM pg_class WHERE relnamespace = 'public'::regnamespace
        ));
 
--- Právo CREATE ve schématu public omezte na vlastníka tabulek a jeho členy.
--- PostgreSQL 13 ho ve výchozím stavu dává všem (PUBLIC). Kdo ho má, může do
--- public přidat funkci, kterou pak s právy vlastníka spustí přepočet výstupů
--- (refresh_metrics / refresh_reports), a tím obejít RLS.
--- Oba dotazy musí vrátit prázdný výsledek. Přepočet se jinak odmítne spustit.
+-- CREATE on schema public (must be empty).
 SELECT r.rolname AS role_with_create_on_public
 FROM pg_roles r
 WHERE has_schema_privilege(r.oid, 'public', 'CREATE')
@@ -105,9 +96,7 @@ WHERE p.pronamespace = 'public'::regnamespace AND NOT r.rolsuper
                                     WHERE oid = 'public.clients'::regclass), 'USAGE')
 ORDER BY 1;
 
--- Práva API a BI, která RLS neohlídá. Všechny sloupce musí být false / 0:
--- TRUNCATE maže bez ohledu na RLS, TRIGGER a CREATE umožňují podstrčit kód,
--- který pak spustí vlastník.
+-- Privileges RLS does not cover (must be false / 0).
 SELECT r.rolname,
        has_schema_privilege(r.oid, 'public', 'CREATE') AS create_public,
        (SELECT count(*) FROM pg_class c
@@ -119,9 +108,7 @@ FROM pg_roles r
 WHERE r.rolname = 'app_backend'
    OR r.rolname IN (SELECT db_role FROM public.users WHERE db_role IS NOT NULL);
 
--- Datové sloupce nemají mít statistiky plánovače (upgrade.sql): EXPLAIN by
--- jinak prozrazoval rozložení cizích hodnot. Musí vrátit prázdný výsledek;
--- zbylé řádky zmizí po opětovném spuštění upgrade.sql.
+-- Data columns with planner statistics (must be empty).
 SELECT s.tablename, s.attname AS column_with_statistics
 FROM pg_stats s
 JOIN pg_class c ON c.relnamespace = 'public'::regnamespace AND c.relname = s.tablename

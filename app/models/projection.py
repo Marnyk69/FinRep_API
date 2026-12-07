@@ -3,7 +3,7 @@ from app.core.database import Base
 
 
 class IndexSeries(Base):
-    """Index series a subclass can be simulated with (maintained by sql/projection.sql)."""
+    """Index series used by the simulation."""
     __tablename__ = "index_series"
     __table_args__ = {"schema": "public"}
 
@@ -15,7 +15,7 @@ class IndexSeries(Base):
 
 
 class IndexReturn(Base):
-    """Monthly return of an index series (written by the worker only)."""
+    """Monthly return of an index series."""
     __tablename__ = "index_returns"
     __table_args__ = {"schema": "public"}
 
@@ -26,7 +26,7 @@ class IndexReturn(Base):
 
 
 class ClientSimAllocation(Base):
-    """Split of subclasses the advisor proposes for a client."""
+    """Subclass split proposed for a client."""
     __tablename__ = "client_sim_allocations"
     __table_args__ = {"schema": "public"}
 

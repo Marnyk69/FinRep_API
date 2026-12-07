@@ -23,7 +23,6 @@ def create_client(data: ClientCreate, db: Session = Depends(get_db)):
 
 @router.get("", response_model=list[ClientResponse])
 def get_clients(include_archived: bool = False, page: Page = Depends(), db: Session = Depends(get_db)):
-    # Archived clients (is_active = false) are listed only on request.
     query = db.query(Client).filter(Client.advisor_id == db.info["advisor_id"])
     if not include_archived:
         query = query.filter(Client.is_active.is_(True))

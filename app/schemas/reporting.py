@@ -109,20 +109,18 @@ class ProductTimeseriesResponse(PortfolioTimeseriesResponse):
     product_title: str | None
 
 
-
 class AllocationResponse(PeriodReturns):
-    """One item of a dimension with the returns of its part of the portfolio
-    (CZK; calculated as a small portfolio of the holdings' shares)."""
+    """Allocation item with the returns of its part of the portfolio."""
     advisor_id: int
     client_id: int
     client_name: str | None
-    dimension: str            # region | currency | class | subclass
-    item_code: str            # e.g. europe, USD, equity, equity_europe; 'unclassified' = missing weights
+    dimension: str
+    item_code: str
     item_name: str
-    parent_code: str | None   # subclass: code of its class
+    parent_code: str | None
     sort_order: int | None
-    value_czk: Amount         # 0 = only products sold within the periods
-    weight: Amount | None     # share within the client and dimension
+    value_czk: Amount
+    weight: Amount | None
     as_of_date: date
     start_date: date | None
     initial_value: Amount | None
@@ -139,10 +137,7 @@ class AllocationResponse(PeriodReturns):
 
 
 class CalcIssueResponse(Schema):
-    """A problem of a holding found by the calculation (codes: sql/reporting.sql).
-    severity 'error': the holding could not be calculated and is missing from
-    the report (or shown with an older calculation); 'warning': it is
-    calculated, with the caveat given by the issue and detail."""
+    """Issue of a holding found by the calculation."""
     advisor_id: int
     client_id: int
     client_name: str | None
@@ -153,9 +148,9 @@ class CalcIssueResponse(Schema):
     product_title: str | None
     currency_code: CurrencyCode
     as_of_date: date
-    severity: str             # error | warning
-    issue: str                # e.g. missing_rate, no_valuation, artificial_withdrawal
-    detail: str | None        # e.g. the amount and day of an assumed withdrawal
+    severity: str
+    issue: str
+    detail: str | None
     refreshed_at: datetime
 
 
@@ -171,9 +166,9 @@ class ClientAssetResponse(Schema):
     asset_subclass_name: str | None
     is_investment: bool | None
     ownership_share: Amount | None
-    value: Amount | None          # client's share; null = exchange rate missing
+    value: Amount | None
     value_date: date | None
-    value_source: str             # valuation | purchase
+    value_source: str
     refreshed_at: datetime
 
 
@@ -187,9 +182,9 @@ class ClientLiabilityResponse(Schema):
     title: str | None
     liability_type_name: str | None
     ownership_share: Amount | None
-    balance: Amount | None        # client's share, positive; null = exchange rate missing
+    balance: Amount | None
     balance_date: date | None
-    balance_source: str           # balance | principal
+    balance_source: str
     refreshed_at: datetime
 
 
@@ -202,10 +197,10 @@ class NetWorthResponse(Schema):
     investments_value: Amount
     assets_value: Amount
     liabilities_value: Amount
-    net_worth: Amount             # investments + assets - liabilities
+    net_worth: Amount
     asset_count: int
     liability_count: int
-    unconverted_count: int        # items without an exchange rate, missing from the totals
+    unconverted_count: int
     refreshed_at: datetime
 
 
@@ -213,4 +208,4 @@ class RefreshResponse(Schema):
     currency_code: CurrencyCode
     as_of_date: date
     calculated_holdings: int
-    skipped_holdings: int         # errors listed by /clients/{id}/reports/issues
+    skipped_holdings: int

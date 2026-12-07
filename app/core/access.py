@@ -86,9 +86,8 @@ def apply_update(obj, data, exclude=None):
         setattr(obj, key, value)
 
 
-
 class Page:
-    """limit/offset for list endpoints; results always have a stable order."""
+    """Limit and offset for list endpoints."""
 
     def __init__(
         self,
@@ -104,8 +103,7 @@ def paginate(query, page, *order_by):
 
 
 def set_ownership(db, model, parent_column, parent_id, client_id, share):
-    """Create or update an ownership link. The caller has locked the parent row,
-    so concurrent requests cannot push the total over 100 %."""
+    """Create or update an ownership link."""
     others = db.query(func.coalesce(func.sum(model.ownership_share), 0)).filter(
         parent_column == parent_id, model.client_id != client_id
     ).scalar()
@@ -120,10 +118,7 @@ def set_ownership(db, model, parent_column, parent_id, client_id, share):
 
 
 def replace_ownerships(db, model, parent_column, parent_id, owners, lock_parent):
-    """Set the complete list of owners in one transaction (transfer, split).
-
-    Lock order is the same as everywhere else: clients first, then the parent.
-    """
+    """Replace the full list of owners."""
     shares = {}
     for owner in owners:
         if owner.client_id in shares:

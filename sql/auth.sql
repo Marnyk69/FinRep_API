@@ -1,5 +1,4 @@
--- Nové přihlašovací tabulky. Lze spustit i tam, kde již byly vytvořeny.
--- Bez výchozích hesel; každému uživateli vložit jeho Argon2 hash.
+-- Login credentials and sessions. Safe to rerun.
 CREATE TABLE IF NOT EXISTS public.user_credentials (
     user_id BIGINT PRIMARY KEY REFERENCES public.users(id) ON DELETE CASCADE,
     password_hash TEXT NOT NULL,
@@ -22,6 +21,5 @@ CREATE TABLE IF NOT EXISTS public.user_sessions (
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
--- Zneplatnění relací při změně hesla nebo druhého faktoru.
 CREATE INDEX IF NOT EXISTS user_sessions_user_id_idx ON public.user_sessions (user_id);
 

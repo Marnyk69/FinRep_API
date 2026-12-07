@@ -1,115 +1,24 @@
 -- =========================================================
--- Výpočty metrik výnosnosti (PostgreSQL 13)
--- Spustit po reporting.sql. Skript lze spouštět opakovaně.
---
--- Struktura (každý výpočet je jen na jednom místě):
---   czk_rate, convert_amount přepočet měn kurzem ČNB nejvýš 7 dní starým
---   account_product_events   které ocenění a toky držby vstupují do výpočtu
---   calc_series              denní řada sady událostí (jedna držba nebo portfolio):
---                            hodnota, kumulativní toky, index TWR, drawdown
---   calc_timeseries          řádky časových řad pro BI (dny ocenění, zaokrouhleno)
---   calc_returns             výnosnost za celé období a za N let z calc_series
---   calc_returns_wide        totéž jako jeden řádek (return_metrics)
---   calc_account_product_metrics  calc_returns_wide nad jednou držbou
---   holding_allocation       podíly držeb v regionech, měnách, třídách a podtřídách
---                            (pro alokaci a její výnosnost i pro worker výhledu)
---   refresh_reports          výstupy rpt_*: produkty, časové řady, souhrn, alokace,
---                            problémy držeb, ostatní majetek, dluhy a čisté jmění
---   refresh_metrics          metriky držeb (account_product_metrics) a jejich
---                            problémy: chyby a upozornění (account_product_issues)
---   refresh_my_reports       totéž pro jednoho poradce, spouští ho API
---   clients_active_changed   archivace / obnovení klienta se projeví ve výstupech hned
---
--- Souběh: každý zápis do výstupů si nejdřív zamkne rpt_portfolio_products
--- (SHARE ROW EXCLUSIVE). Čtení to neblokuje, dva přepočty se seřadí za sebe
--- a účet jen pro čtení takový zámek získat nemůže.
---
--- Výběr produktů: account_product_metrics a account_product_issues se počítají
--- pro všechny držby (aby refresh_reports po změně is_in_portfolio nemusel
--- přepočítávat metriky). Výstupy rpt_* obsahují jen produkty s is_in_portfolio
--- a jen aktivní (nearchivované) klienty; většina se staví z rpt_portfolio_products.
--- Každý výstup nese jméno klienta (u produktů i účet a název produktu), aby
--- šel přímo použít v BI.
---
--- Konvence výpočtu výnosnosti:
---   * Toky: do výpočtu vstupují druhy s flow_types.direction 'deposit'
---     (vklad), 'withdrawal' (výběr), 'final_withdrawal' (závěrečný výběr,
---     vypořádání prodeje: výběr, který držbu ukončí) a 'income' (výnos:
---     kupón, dividenda); druhy 'none' (např. poplatek strhnutý z držby) ne.
---     Částka se bere v absolutní hodnotě, směr určuje druh toku.
---   * Ocenění = hodnota na konci dne včetně toků toho dne. Hodnota převzetí
---     (takeover_value) se bere jako ocenění, pokud k tomu dni jiné chybí.
---   * Začátek sledování = první ocenění, pokud není po prvním toku;
---     počáteční hodnota = toto ocenění minus toky téhož dne (nejméně 0).
---     Jinak den prvního toku s počáteční hodnotou 0.
---   * Koncová hodnota = poslední ocenění do data výpočtu. Toky po něm se
---     do výpočtu nezahrnou (bez ocenění by vypadaly jako zisk nebo ztráta).
---   * Ukončení držby = dřívější z account_products.end_date a dne
---     závěrečného výběru (do data výpočtu). Koncová hodnota je 0, ocenění
---     od ukončení se nepoužijí. Konec sledování = ukončení, nebo poslední
---     tok, je-li pozdější (vypořádání po ukončení smlouvy).
---     Skutečný výnos z prodeje zná jen zadaný závěrečný výběr. Když chybí
---     a zbývá kladná hodnota (poslední ocenění + toky po něm), dosadí se
---     odhad: její výběr v poslední den (událost artificial_withdrawal,
---     stejnojmenné upozornění). Bez jediného ocenění ji spočítat nejde
---     (missing_withdrawal).
---   * Kurz se hledá jen pro ocenění a toky, které výpočet použije.
---   * Mezi oceněními má držba hodnotu posledního ocenění + toky od něj,
---     po datu koncové hodnoty zůstává zmrazená (výnos 0). Portfolio = součet
---     držeb. Podíl vlastnictví (account_ownership) platí pro celou historii.
---   * Období N let končí datem koncové hodnoty (end_value_date) a začíná
---     o N let dříve. Pokud sledování začalo později, sloupce období jsou NULL.
---     U ukončené držby jde o poslední roky před ukončením.
---   * TWR: zřetězení dílčích výnosů mezi dny ocenění (Modified Dietz) do
---     indexu od začátku sledování. TWR za období = index na konci / index
---     k poslednímu dni ocenění do začátku období, takže tabulky sedí s grafy.
---     XIRR: hodnota na začátku období, toky, koncová hodnota; roční sazba
---     (365denní rok jako Excel), u více kořenů ten, ke kterému dojde
---     výpočet z odhadu 10 % p.a. (viz funkce xirr).
---     Období kratší než rok se neanualizuje (GIPS 2.A.12): twr_annualized
---     je NULL a xirr je kumulativní výnos za období, spočítaný přímo
---     z růstu za období (viz funkce xirr_log_growth).
---   * V období N let se držba převzatá do portfolia během období počítá
---     jako vklad (net_deposits_Ny), na začátku období v portfoliu nebyla.
---   * Platí: end_value = initial_value_Ny + net_deposits_Ny - income_Ny + gain_Ny.
---   * Součet gain_1y produktů se nemusí rovnat gain_1y portfolia: produkt
---     sledovaný kratší dobu má 1y NULL a období produktu končí jeho
---     vlastním end_value_date.
+-- Return calculations (PostgreSQL 13). Run after reporting.sql; safe to rerun.
 -- =========================================================
 BEGIN;
-SET LOCAL client_min_messages = warning;        -- bez hlášek o DROP ... CASCADE
+SET LOCAL client_min_messages = warning;
 
--- Úklid předchozích verzí: změnil se návratový typ, souhrn je v refresh_reports
--- a calc_portfolio_returns nahradily výstupy (odstraní ji DROP TYPE ... CASCADE)
+-- Objects from earlier versions.
 DROP PROCEDURE IF EXISTS refresh_portfolio_summary();
-DROP PROCEDURE IF EXISTS refresh_metrics(DATE, CHAR(3));   -- přibyl parametr p_advisor_id
-DROP PROCEDURE IF EXISTS refresh_reports();                -- přibyl parametr p_client_ids
+DROP PROCEDURE IF EXISTS refresh_metrics(DATE, CHAR(3));
+DROP PROCEDURE IF EXISTS refresh_reports();
 DROP FUNCTION IF EXISTS calc_portfolio_returns(BIGINT, CHAR(3), INT[]);
 DROP FUNCTION IF EXISTS calc_account_product_metrics(BIGINT, DATE, CHAR(3));
-DROP TYPE IF EXISTS holding_event CASCADE;      -- spolu s funkcemi níže, vzniknou znovu
+DROP TYPE IF EXISTS holding_event CASCADE;
 DROP TYPE IF EXISTS return_metrics CASCADE;
 
 
 -- ---------------------------------------------------------
--- Přepočet měn
--- exchange_rates: 1 jednotka měny = rate Kč, jako na kurzovním lístku ČNB;
--- kurzy ČNB stahuje worker každý den (worker/exchange_rates.py). Koruna je
--- základ: do korun a z korun stačí kurz jedné měny, mezi dvěma cizími
--- měnami se počítá přes korunu.
--- Použije se poslední kurz k danému dni, nejvýš 7 dní starý. ČNB vyhlašuje
--- kurzy v pracovní dny kolem 14:30; přes Vánoce nebo Velikonoce bývá poslední
--- kurz starý až 6 dní (dny volna a den, kdy ještě nevyšel). Starší kurz se
--- nepoužije: přepočet vrátí NULL a držba se v reportu objeví jako
--- missing_rate, místo aby se tiše přepočetla zastaralým kurzem (třeba když
--- se kurzy přestanou stahovat).
+-- Currency conversion with the latest ČNB rate, at most 7 days old.
 -- ---------------------------------------------------------
 
--- Starší databáze měla kurzy vůči euru (1 EUR = rate jednotek měny). Jednou
--- se převedou na koruny: kurz měny ke dni = kurz koruny / kurz měny (oba
--- vůči euru), kurz eura = kurz koruny. Kurz koruny se hledá stejně jako při
--- přepočtu: poslední k danému dni, nejvýš 7 dní starý. Kurz, ke kterému
--- žádný kurz koruny není, převést nejde a smaže se s varováním (do korun ho
--- nešlo použít ani dřív). Převedená tabulka má omezení exchange_rates_not_base.
+-- Older databases kept rates against EUR: convert them to CZK once.
 DO $$
 DECLARE l_dropped TEXT;
 BEGIN
@@ -160,30 +69,11 @@ RETURNS NUMERIC LANGUAGE sql STABLE AS $$
               ELSE p_amount * czk_rate(p_from, p_date) / czk_rate(p_to, p_date) END
 $$;
 
-DROP FUNCTION IF EXISTS eur_rate(CHAR(3), DATE);                -- kurzy vůči euru (starší verze)
+DROP FUNCTION IF EXISTS eur_rate(CHAR(3), DATE);
 
 
 -- ---------------------------------------------------------
--- XIRR: roční sazba r, při které je současná hodnota toků nulová,
---   Σ a_i / (1 + r)^((d_i - d_1) / 365) = 0,
--- stejná definice jako funkce XIRR v Excelu (365denní rok). Částky jsou
--- z pohledu investora: vklad -, výběr, výnos a koncová hodnota +.
--- Hledá se růst za celé období místo roční sazby (logaritmická
--- transformace): u = ln((1 + r)^T), kde T je délka období v letech
--- a s_i = podíl období od prvního toku (0 až 1):
---   f(u) = Σ a_i · e^(-u · s_i) = 0.
--- Je to tatáž rovnice v jiné proměnné: (1 + r)^(-t_i) = e^(-u · s_i) a
--- u a r si pro r > -1 odpovídají jedna ku jedné, kořeny jsou tedy stejné.
--- Krátké i dlouhé období ale mají stejný rozsah hledání |u| <= 50 (růst
--- za celé období e^-50 až e^50) a výpočet nepřeteče. Z u se pak přímo
--- spočítá výsledek: za celé období e^u - 1, ročně e^(u / T) - 1.
---  1) Newtonova metoda od 10 % p.a.,
---  2) když nedojde k řešení: změna znaménka f po krocích 0,25 nejblíž
---     odhadu (střídavě vpravo a vlevo) a bisekce v nalezeném intervalu.
---     Najde i kořen, když má f na krajích rozsahu stejné znaménko.
--- Má-li rovnice víc kořenů (jen když se znaménko toků mění víckrát),
--- vrací ten, ke kterému dojde Newtonova metoda z 10 % p.a., jako Excel
--- s výchozím odhadem; když nedojde, ten nejbližší odhadu.
+-- XIRR, solved for the growth over the whole period.
 -- ---------------------------------------------------------
 DROP FUNCTION IF EXISTS xirr_npv(DOUBLE PRECISION, DOUBLE PRECISION[], DOUBLE PRECISION[]);
 CREATE FUNCTION xirr_npv(
@@ -202,32 +92,29 @@ END
 $$;
 
 
--- Růst za celé období u = ln(1 + výnos za období). -Infinity = nic se
--- nevrátilo (ztráta 100 %). NULL: méně než dva toky, nulová délka období,
--- žádný záporný tok (nic nevloženo) nebo kořen v rozsahu není.
 CREATE OR REPLACE FUNCTION xirr_log_growth(p_dates DATE[], p_amounts NUMERIC[])
 RETURNS DOUBLE PRECISION
 LANGUAGE plpgsql IMMUTABLE AS $$
 DECLARE
-    c_limit CONSTANT DOUBLE PRECISION := 50;     -- rozsah hledání |u|
-    c_step  CONSTANT DOUBLE PRECISION := 0.25;   -- krok hledání změny znaménka
+    c_limit CONSTANT DOUBLE PRECISION := 50;
+    c_step  CONSTANT DOUBLE PRECISION := 0.25;
     n       INT := coalesce(array_length(p_amounts, 1), 0);
     d1      DATE;
-    T       DOUBLE PRECISION;                    -- délka období v letech
-    s       DOUBLE PRECISION[];                  -- podíl období od prvního toku
+    T       DOUBLE PRECISION;
+    s       DOUBLE PRECISION[];
     a       DOUBLE PRECISION[];
-    u0      DOUBLE PRECISION;                    -- odhad: 10 % p.a.
+    u0      DOUBLE PRECISION;
     u       DOUBLE PRECISION;
     u_new   DOUBLE PRECISION;
     f       DOUBLE PRECISION;
     df      DOUBLE PRECISION;
     x       DOUBLE PRECISION;
     f_x     DOUBLE PRECISION;
-    right_u DOUBLE PRECISION;                    -- dosud prohledáno vpravo / vlevo od odhadu
+    right_u DOUBLE PRECISION;
     right_f DOUBLE PRECISION;
     left_u  DOUBLE PRECISION;
     left_f  DOUBLE PRECISION;
-    lo      DOUBLE PRECISION;                    -- interval se změnou znaménka
+    lo      DOUBLE PRECISION;
     hi      DOUBLE PRECISION;
     f_lo    DOUBLE PRECISION;
     mid     DOUBLE PRECISION;
@@ -243,7 +130,7 @@ BEGIN
 
     SELECT min(d), (max(d) - min(d)) / 365.0 INTO d1, T FROM unnest(p_dates) AS d;
     IF T = 0 THEN
-        RETURN NULL;                             -- všechny toky v jeden den
+        RETURN NULL;
     END IF;
     FOR i IN 1..n LOOP
         s[i] := (p_dates[i] - d1) / 365.0 / T;
@@ -253,13 +140,13 @@ BEGIN
     END LOOP;
 
     IF NOT has_neg THEN
-        RETURN NULL;                             -- nic nevloženo
+        RETURN NULL;
     ELSIF NOT has_pos THEN
-        RETURN '-Infinity';                      -- nic se nevrátilo: ztráta 100 %
+        RETURN '-Infinity';
     END IF;
 
     BEGIN
-        -- 1) Newtonova metoda
+        -- Newton's method
         u0 := T * ln(1.1);
         u  := u0;
         FOR k IN 1..100 LOOP
@@ -278,7 +165,7 @@ BEGIN
             u := u_new;
         END LOOP;
 
-        -- 2) Nejbližší změna znaménka od odhadu, střídavě vpravo a vlevo
+        -- Nearest sign change around the estimate
         right_u := u0;
         right_f := xirr_npv(u0, s, a);
         left_u  := u0;
@@ -305,10 +192,10 @@ BEGIN
             EXIT WHEN right_u >= c_limit AND left_u <= -c_limit;
         END LOOP;
         IF lo IS NULL THEN
-            RETURN NULL;                         -- v rozsahu není řešení
+            RETURN NULL;
         END IF;
 
-        -- Bisekce: z intervalu se ponechá polovina, kde se znaménko mění
+        -- Bisection
         FOR k IN 1..200 LOOP
             mid   := (lo + hi) / 2;
             f_mid := xirr_npv(mid, s, a);
@@ -328,8 +215,6 @@ END
 $$;
 
 
--- XIRR jako roční sazba (jako funkce XIRR v Excelu): e^(u / T) - 1.
--- Přepočet výnosnosti (calc_returns) bere výsledek přímo z u.
 CREATE OR REPLACE FUNCTION xirr(p_dates DATE[], p_amounts NUMERIC[])
 RETURNS NUMERIC
 LANGUAGE plpgsql IMMUTABLE AS $$
@@ -338,46 +223,40 @@ DECLARE
     T DOUBLE PRECISION;
 BEGIN
     IF u = '-Infinity' THEN
-        RETURN -1;                               -- ztráta 100 %
+        RETURN -1;
     END IF;
     SELECT (max(d) - min(d)) / 365.0 INTO T FROM unnest(p_dates) AS d;
     RETURN round((exp(u / T) - 1)::numeric, 10);
 EXCEPTION
     WHEN numeric_value_out_of_range THEN
-        RETURN NULL;                             -- roční sazba velmi krátkého období přeteče
+        RETURN NULL;
 END
 $$;
 
 
-
-
 -- ---------------------------------------------------------
--- Typy
+-- Types
 -- ---------------------------------------------------------
--- Událost držby v měně výpočtu; částka je kladná, směr určuje druh.
--- artificial_withdrawal = výběr zbývající hodnoty ukončené držby dosazený
--- výpočtem (počítá se jako výběr).
 CREATE TYPE holding_event AS (
-    holding_id BIGINT,          -- account_product_id
+    holding_id BIGINT,
     event_date DATE,
-    kind       TEXT,            -- start | valuation | end | deposit | withdrawal | artificial_withdrawal | income
+    kind       TEXT,
     amount     NUMERIC
 );
 
--- Výsledek výpočtu jedné držby nebo portfolia (pořadí = sloupce v tabulkách metrik)
 CREATE TYPE return_metrics AS (
-    start_date        DATE,     -- začátek sledování
-    end_value_date    DATE,     -- datum koncové hodnoty = konec všech období
+    start_date        DATE,
+    end_value_date    DATE,
     initial_value     NUMERIC,
     deposits          NUMERIC,
     withdrawals       NUMERIC,
     income            NUMERIC,
     end_value         NUMERIC,
-    xirr              NUMERIC,  -- 0.0612 = 6,12 % p.a.; období kratší než rok kumulativně
-    twr               NUMERIC,  -- kumulativní
-    twr_annualized    NUMERIC,  -- jen pro období >= 1 rok
-    initial_value_1y  NUMERIC,  -- hodnota na začátku období
-    net_deposits_1y   NUMERIC,  -- vklady - výběry (+ převzaté držby)
+    xirr              NUMERIC,
+    twr               NUMERIC,
+    twr_annualized    NUMERIC,
+    initial_value_1y  NUMERIC,
+    net_deposits_1y   NUMERIC,
     income_1y         NUMERIC,
     gain_1y           NUMERIC,
     twr_1y            NUMERIC,
@@ -386,8 +265,8 @@ CREATE TYPE return_metrics AS (
     net_deposits_3y   NUMERIC,
     income_3y         NUMERIC,
     gain_3y           NUMERIC,
-    twr_3y            NUMERIC,  -- kumulativní
-    twr_3y_annualized NUMERIC,  -- p.a.
+    twr_3y            NUMERIC,
+    twr_3y_annualized NUMERIC,
     xirr_3y           NUMERIC,
     initial_value_5y  NUMERIC,
     net_deposits_5y   NUMERIC,
@@ -401,13 +280,7 @@ CREATE TYPE return_metrics AS (
 
 
 -- ---------------------------------------------------------
--- Události jedné držby k datu (100 % držby, v měně výpočtu)
--- start (počáteční hodnota), ocenění mezi začátkem a koncem, end (koncová
--- hodnota) a toky. U ukončené držby bez zadaného závěrečného výběru navíc
--- artificial_withdrawal: výběr zbývající hodnoty dosazený výpočtem.
--- Pravidla výběru viz Konvence v záhlaví.
--- Když držbu spočítat nejde, vrátí jediný řádek bez data a s důvodem
--- v kind: no_data, no_valuation, missing_rate, missing_withdrawal.
+-- Events of one holding up to a date, in the calculation currency.
 -- ---------------------------------------------------------
 CREATE FUNCTION account_product_events(
     p_account_product_id BIGINT,
@@ -416,25 +289,25 @@ CREATE FUNCTION account_product_events(
 RETURNS SETOF holding_event
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
-    l_end_date  DATE;            -- account_products.end_date, pokud nastalo do data výpočtu
-    l_final     DATE;            -- den závěrečného výběru (druh final_withdrawal)
-    l_closed    DATE;            -- ukončení: dřívější z obou
-    l_vd        DATE[];          -- ocenění: data
-    l_vv        NUMERIC[];       --          hodnoty (po přepočtu v měně výpočtu)
-    l_vc        CHAR(3)[];       --          měny
-    l_fd        DATE[];          -- toky: data
-    l_fa        NUMERIC[];       --       částky, kladné (po přepočtu v měně výpočtu)
-    l_fc        CHAR(3)[];       --       měny
-    l_fk        TEXT[];          --       deposit / withdrawal / income
+    l_end_date  DATE;
+    l_final     DATE;
+    l_closed    DATE;
+    l_vd        DATE[];
+    l_vv        NUMERIC[];
+    l_vc        CHAR(3)[];
+    l_fd        DATE[];
+    l_fa        NUMERIC[];
+    l_fc        CHAR(3)[];
+    l_fk        TEXT[];
     l_nv        INT;
     l_nf        INT;
     l_start     DATE;
     l_init      NUMERIC := 0;
     l_end       DATE;
     l_end_value NUMERIC;
-    l_rest      NUMERIC;         -- hodnota ukončené držby, která nebyla vybrána
-    l_assumed   NUMERIC;         -- dosazený výběr zbývající hodnoty
-    l_issue     TEXT;            -- důvod, proč držbu spočítat nejde
+    l_rest      NUMERIC;
+    l_assumed   NUMERIC;
+    l_issue     TEXT;
     i           INT;
 BEGIN
     SELECT CASE WHEN ap.end_date <= p_as_of THEN ap.end_date END INTO l_end_date
@@ -444,8 +317,7 @@ BEGIN
         RETURN;
     END IF;
 
-    -- Toky do data výpočtu druhů, které do výpočtu vstupují; zatím bez
-    -- přepočtu. Závěrečný výběr se počítá jako výběr a navíc ukončí držbu.
+    -- Flows
     SELECT array_agg(f.flow_date ORDER BY f.flow_date, f.id),
            array_agg(abs(f.value) ORDER BY f.flow_date, f.id),
            array_agg(f.currency_code ORDER BY f.flow_date, f.id),
@@ -459,10 +331,9 @@ BEGIN
       AND f.flow_date <= p_as_of
       AND ft.direction <> 'none';
 
-    l_closed := least(l_end_date, l_final);           -- LEAST přeskočí NULL
+    l_closed := least(l_end_date, l_final);
 
-    -- Ocenění do data výpočtu, u ukončené držby jen před ukončením
-    -- (+ hodnota převzetí, pokud k tomu dni ocenění chybí); zatím bez přepočtu
+    -- Valuations
     SELECT array_agg(s.d ORDER BY s.d), array_agg(s.val ORDER BY s.d), array_agg(s.cur ORDER BY s.d)
     INTO l_vd, l_vv, l_vc
     FROM (
@@ -484,20 +355,19 @@ BEGIN
     l_nv := coalesce(array_length(l_vd, 1), 0);
     l_nf := coalesce(array_length(l_fd, 1), 0);
 
-    -- Začátek a konec sledování (jen podle dat)
-    l_start := least(l_vd[1], l_fd[1]);              -- první ocenění nebo tok
+    l_start := least(l_vd[1], l_fd[1]);
     IF l_start IS NULL THEN
         l_issue := 'no_data';
     ELSIF l_closed IS NOT NULL THEN
-        l_end := greatest(l_closed, l_fd[l_nf]);     -- pozdější tok (vypořádání) posune konec
+        l_end := greatest(l_closed, l_fd[l_nf]);
     ELSIF l_nv > 0 THEN
-        l_end := l_vd[l_nv];                         -- poslední ocenění
-        l_nf  := (SELECT count(*) FROM unnest(l_fd) AS d WHERE d <= l_end);  -- toky po něm vypadnou
+        l_end := l_vd[l_nv];
+        l_nf  := (SELECT count(*) FROM unnest(l_fd) AS d WHERE d <= l_end);
     ELSE
-        l_issue := 'no_valuation';                   -- otevřená držba bez ocenění
+        l_issue := 'no_valuation';
     END IF;
 
-    -- Přepočet jen toho, co výpočet použije; chybějící kurz = neúplná data
+    -- Conversion
     IF l_issue IS NULL THEN
         FOR i IN 1..l_nv LOOP
             IF l_vc[i] <> p_currency THEN
@@ -518,8 +388,6 @@ BEGIN
     END IF;
 
     IF l_issue IS NULL THEN
-        -- Ocenění v den začátku je stav po tocích toho dne: počáteční
-        -- hodnota je ocenění minus tyto toky (nejméně 0)
         IF l_nv > 0 AND l_vd[1] = l_start THEN
             l_init := greatest(l_vv[1] - coalesce((
                 SELECT sum(CASE WHEN f.k = 'deposit' THEN f.a ELSE -f.a END)
@@ -531,10 +399,7 @@ BEGIN
             l_end_value := l_vv[l_nv];
         ELSE
             l_end_value := 0;
-            -- Ukončená držba bez zadaného závěrečného výběru: zbývá-li kladná
-            -- hodnota (poslední ocenění + toky po něm), dosadí se její výběr.
-            -- Je to odhad, skutečný výnos z prodeje zná jen závěrečný výběr.
-            -- Bez jediného ocenění nevíme, kolik zbývalo.
+            -- Closed without a final withdrawal: assume the remaining value is withdrawn.
             IF l_final IS NULL THEN
                 l_rest := coalesce(l_vv[l_nv], 0) + coalesce((
                     SELECT sum(CASE WHEN f.k = 'deposit' THEN f.a ELSE -f.a END)
@@ -573,22 +438,19 @@ $$;
 
 
 -- ---------------------------------------------------------
--- Denní řada sady událostí (jedna držba nebo celé portfolio)
--- Řádek = den s událostí, vzestupně. Hodnota na konci dne, toky
--- kumulativně od začátku, index TWR od začátku sledování (mění se jen
--- v den ocenění) a pokles od jeho dosavadního maxima. Bez zaokrouhlení.
+-- Daily series of a set of events: value, flows, TWR index and drawdown.
 -- ---------------------------------------------------------
 CREATE FUNCTION calc_series(p_events holding_event[])
 RETURNS TABLE (
     value_date    DATE,
-    value         NUMERIC,       -- hodnota na konci dne
-    initial_value NUMERIC,       -- součet počátečních hodnot držeb zahájených do data
-    deposits      NUMERIC,       -- kumulativně od začátku
+    value         NUMERIC,
+    initial_value NUMERIC,
+    deposits      NUMERIC,
     withdrawals   NUMERIC,
     income        NUMERIC,
-    is_valuation  BOOLEAN,       -- některá držba má ten den bod ocenění (start / ocenění / konec)
-    twr           NUMERIC,       -- kumulativní TWR; NULL po dílčí ztrátě >= 100 %
-    drawdown      NUMERIC,       -- index TWR / jeho dosavadní maximum - 1
+    is_valuation  BOOLEAN,
+    twr           NUMERIC,
+    drawdown      NUMERIC,
     twr_gaps      INT,
     gap_start     DATE)
 LANGUAGE plpgsql STABLE AS $$
@@ -596,11 +458,11 @@ LANGUAGE plpgsql STABLE AS $$
 DECLARE
     r        RECORD;
     l_first  BOOLEAN := TRUE;
-    l_t      DATE;               -- začátek dílčího období
-    l_vprev  NUMERIC;            -- hodnota na začátku dílčího období
+    l_t      DATE;
+    l_vprev  NUMERIC;
     l_cf     NUMERIC;
-    l_s1     NUMERIC := 0;       -- toky v dílčím období
-    l_s2     NUMERIC := 0;       -- toky vážené dny od začátku dílčího období
+    l_s1     NUMERIC := 0;
+    l_s2     NUMERIC := 0;
     l_den    NUMERIC;
     l_gain   NUMERIC;
     l_r      NUMERIC;
@@ -613,26 +475,22 @@ BEGIN
     withdrawals   := 0;
     income        := 0;
 
-    -- Hodnota držby v den t = kotva posledního bodu (start / valuation / end)
-    -- <= t + toky držby do t; kotva = hodnota bodu minus toky držby do konce
-    -- jeho dne (u startu nic, toky toho dne jsou až po něm). Změny kotev a toky
-    -- se sčítají napříč držbami, kumulativní součet za dny je hodnota sady.
     FOR r IN
         WITH ev AS (
             SELECT e.holding_id, e.event_date AS d, e.kind, e.amount,
                    CASE e.kind WHEN 'start' THEN 1 WHEN 'valuation' THEN 2
-                               WHEN 'end' THEN 3 ELSE 0 END AS ord,           -- 0 = tok
+                               WHEN 'end' THEN 3 ELSE 0 END AS ord,
                    CASE e.kind WHEN 'deposit'    THEN e.amount
                                WHEN 'withdrawal' THEN -e.amount
-                               WHEN 'artificial_withdrawal' THEN -e.amount   -- dosazený výběr
-                               WHEN 'income'     THEN -e.amount END AS flow  -- z pohledu držby
+                               WHEN 'artificial_withdrawal' THEN -e.amount
+                               WHEN 'income'     THEN -e.amount END AS flow
             FROM unnest(p_events) e
         ),
         anchored AS (
             SELECT ev.*,
                    CASE WHEN ev.kind = 'start' THEN ev.amount
                         ELSE ev.amount - coalesce(sum(ev.flow)
-                             OVER (PARTITION BY ev.holding_id ORDER BY ev.d), 0)  -- RANGE = celý den
+                             OVER (PARTITION BY ev.holding_id ORDER BY ev.d), 0)
                    END AS anchor
             FROM ev
         ),
@@ -662,23 +520,20 @@ BEGIN
         gap_start     := NULL;
 
         IF l_first THEN
-            -- toky prvního dne jsou už v hodnotě na jeho konci
             l_first := FALSE;
             l_t     := r.d;
             l_vprev := r.v;
         ELSE
-            -- externí tok dne z pohledu držby: vklad / převzetí +, výběr / výnos -
             l_cf := r.ent + r.dep - r.wd - r.inc;
             l_s1 := l_s1 + l_cf;
             l_s2 := l_s2 + l_cf * (r.d - l_t);
 
-            IF r.pt THEN                         -- konec dílčího období (Modified Dietz)
+            IF r.pt THEN
                 l_den  := l_vprev + l_s1 - l_s2 / (r.d - l_t);
                 l_gain := r.v - l_vprev - l_s1;
                 IF l_den > 0 THEN
                     IF l_growth IS NOT NULL THEN
                         l_r := l_gain / l_den;
-                        -- zaokrouhlení drží délku čísla NUMERIC v rozumných mezích
                         l_growth := CASE WHEN 1 + l_r > 0 THEN round(l_growth * (1 + l_r), 20) END;
                         l_peak   := greatest(l_peak, l_growth);
                     END IF;
@@ -706,7 +561,7 @@ $$;
 
 
 -- ---------------------------------------------------------
--- Časová řada pro BI: dny ocenění, částky zaokrouhlené na haléře
+-- Time series for BI.
 -- ---------------------------------------------------------
 CREATE FUNCTION calc_timeseries(p_events holding_event[])
 RETURNS TABLE (
@@ -737,33 +592,32 @@ $$;
 
 
 -- ---------------------------------------------------------
--- Výnosnost sady událostí za celé období (period_years NULL) a za každé
--- období z p_years, na které je dost historie.
+-- Returns for the whole period and for the last N years.
 -- ---------------------------------------------------------
 CREATE FUNCTION calc_returns(
     p_events holding_event[],
     p_years  INT[] DEFAULT '{1,3,5}')
 RETURNS TABLE (
-    period_years   INT,          -- NULL = celé sledované období
+    period_years   INT,
     period_start   DATE,
     period_end     DATE,
-    initial_value  NUMERIC,      -- celé období: počáteční hodnoty držeb; N let: hodnota na konci dne period_start
-    deposits       NUMERIC,      -- N let: včetně držeb převzatých během období
+    initial_value  NUMERIC,
+    deposits       NUMERIC,
     withdrawals    NUMERIC,
     income         NUMERIC,
     end_value      NUMERIC,
     gain           NUMERIC,
-    twr            NUMERIC,      -- kumulativní
-    twr_annualized NUMERIC,      -- N let: p.a.; celé období jen >= 1 rok
-    xirr           NUMERIC,      -- p.a.; celé období kratší než rok: kumulativně
+    twr            NUMERIC,
+    twr_annualized NUMERIC,
+    xirr           NUMERIC,
     twr_gap        TEXT)
 LANGUAGE plpgsql STABLE AS $$
 #variable_conflict use_column
 DECLARE
     l_d       DATE[];
     l_v       NUMERIC[];
-    l_in      NUMERIC[];         -- kumulativně: počáteční hodnoty držeb
-    l_dep     NUMERIC[];         -- kumulativně: vklady
+    l_in      NUMERIC[];
+    l_dep     NUMERIC[];
     l_wd      NUMERIC[];
     l_inc     NUMERIC[];
     l_twr     NUMERIC[];
@@ -778,7 +632,7 @@ DECLARE
     l_cf      NUMERIC;
     l_x_dates DATE[];
     l_x_amts  NUMERIC[];
-    l_u       DOUBLE PRECISION;  -- XIRR: ln růstu za období
+    l_u       DOUBLE PRECISION;
     k         INT;
 BEGIN
     SELECT array_agg(s.value_date ORDER BY s.value_date), array_agg(s.value ORDER BY s.value_date),
@@ -794,14 +648,12 @@ BEGIN
         RETURN;
     END IF;
 
-    -- 0 = celé sledované období, jinak N let zpět od posledního dne
     FOREACH l_y IN ARRAY 0 || coalesce(p_years, '{}') LOOP
         CONTINUE WHEN l_y IS NULL OR l_y < 0;
         l_p := CASE WHEN l_y = 0 THEN l_d[1]
                     ELSE (l_d[n] - make_interval(years => l_y))::date END;
-        CONTINUE WHEN l_p < l_d[1];              -- krátká historie: období se nevykazuje
+        CONTINUE WHEN l_p < l_d[1];
 
-        -- poslední den <= začátek období
         l_i0 := 1;
         WHILE l_i0 < n AND l_d[l_i0 + 1] <= l_p LOOP
             l_i0 := l_i0 + 1;
@@ -810,12 +662,12 @@ BEGIN
         period_years := NULLIF(l_y, 0);
         period_start := l_p;
         period_end   := l_d[n];
-        IF l_y = 0 THEN                          -- celé období včetně prvního dne
+        IF l_y = 0 THEN
             initial_value := round(l_in[n], 2);
             deposits      := round(l_dep[n], 2);
             withdrawals   := round(l_wd[n], 2);
             income        := round(l_inc[n], 2);
-        ELSE                                     -- N let po konci dne l_p
+        ELSE
             initial_value := round(l_v[l_i0], 2);
             deposits      := round(l_dep[n] - l_dep[l_i0] + l_in[n] - l_in[l_i0], 2);
             withdrawals   := round(l_wd[n] - l_wd[l_i0], 2);
@@ -829,7 +681,6 @@ BEGIN
         twr_gap        := NULL;
 
         IF l_d[n] > l_p THEN
-            -- Období kratší než rok se neanualizují (GIPS 2.A.12)
             l_years := CASE WHEN l_y > 0 THEN l_y ELSE (l_d[n] - l_p) / 365.25 END;
 
             IF l_gaps[n] > l_gaps[l_i0] THEN
@@ -839,7 +690,6 @@ BEGIN
                 WHERE l_gs[g.i] IS NOT NULL;
             END IF;
 
-            -- TWR z indexu: konec / poslední den do začátku období
             l_growth := CASE WHEN twr_gap IS NULL THEN (1 + l_twr[n]) / (1 + l_twr[l_i0]) END;
             IF l_growth IS NOT NULL THEN
                 twr := round(l_growth - 1, 10);
@@ -848,7 +698,6 @@ BEGIN
                 END IF;
             END IF;
 
-            -- XIRR z pohledu investora: počáteční hodnota a vklad -, výběr / výnos +
             l_x_dates := ARRAY[l_p];
             l_x_amts  := ARRAY[-l_v[l_i0]];
             FOR k IN l_i0 + 1..n LOOP
@@ -859,9 +708,6 @@ BEGIN
                     l_x_amts  := l_x_amts  || (-l_cf);
                 END IF;
             END LOOP;
-            -- Výsledek přímo z růstu za období u: období kratší než rok
-            -- kumulativně e^u - 1, jinak ročně e^(u / T), T = délka v letech
-            -- (365denní rok jako XIRR). -Infinity = nic se nevrátilo.
             l_u  := xirr_log_growth(l_x_dates || l_d[n], l_x_amts || l_v[n]);
             xirr := round((CASE WHEN l_u = '-Infinity' THEN -1
                                 WHEN l_years < 1 THEN exp(l_u) - 1
@@ -876,7 +722,7 @@ $$;
 
 
 -- ---------------------------------------------------------
--- Výnosnost sady událostí jako jeden řádek: celé období + 1, 3 a 5 let
+-- Returns as one row: whole period, 1, 3 and 5 years.
 -- ---------------------------------------------------------
 CREATE FUNCTION calc_returns_wide(p_events holding_event[])
 RETURNS SETOF return_metrics
@@ -925,13 +771,12 @@ LANGUAGE sql STABLE AS $$
                        CASE WHEN bool_or(r.twr_gap IS NOT NULL AND r.period_years = 5) THEN '5 let' END))
         END
     FROM calc_returns(p_events, '{1,3,5}'::int[]) r
-    HAVING count(*) > 0                          -- bez událostí žádný řádek
+    HAVING count(*) > 0
 $$;
 
 
 -- ---------------------------------------------------------
--- Metriky jedné držby k datu (100 % držby). Vrací 0 nebo 1 řádek: držba,
--- kterou spočítat nejde (řádek s důvodem bez data), žádný.
+-- Metrics of one holding.
 -- ---------------------------------------------------------
 CREATE FUNCTION calc_account_product_metrics(
     p_account_product_id BIGINT,
@@ -946,16 +791,7 @@ $$;
 
 
 -- ---------------------------------------------------------
--- Pojistka před každým přepočtem
---  * spustit ho smí jen vlastník tabulek, jeho člen nebo funkce běžící
---    jménem vlastníka,
---  * ve schématu public nesmí být funkce ani operátory cizí role: přepočet
---    běží s právy vlastníka a cizí funkce pojmenovaná jako vestavěná
---    (abs, round ...) by se mohla spustit místo ní. Cizí je role, která není
---    vlastníkem ani jeho členem.
--- Funkce sama vidí jen pg_catalog, podstrčit ji tedy nejde. Procedury
--- přepočtu ji volají jako první příkaz; funkce SECURITY DEFINER (trigger
--- klienta, refresh_my_reports) nemají public v search_path vůbec.
+-- Checks run before every recalculation.
 -- ---------------------------------------------------------
 CREATE OR REPLACE FUNCTION assert_refresh_allowed() RETURNS void
 LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp AS $$
@@ -995,9 +831,7 @@ $$;
 
 
 -- ---------------------------------------------------------
--- Měny a data, ke kterým se staví výstupy majetku, dluhů a čistého jmění:
--- každá měna, ve které existují metriky, k datu jejich posledního výpočtu.
--- CZK vždy (klient může mít jen majetek a dluhy, žádné držby).
+-- Currencies and dates for the asset, liability and net worth outputs.
 -- ---------------------------------------------------------
 CREATE OR REPLACE FUNCTION report_runs()
 RETURNS TABLE (currency_code CHAR(3), as_of_date DATE)
@@ -1012,29 +846,16 @@ $$;
 
 
 -- ---------------------------------------------------------
--- Rozložení každé držby (CZK) do položek dimenzí region, měna, třída a
--- podtřída. Používá ho přepočet výstupů (rpt_client_allocation) i worker
--- výhledu portfolia, takže obě místa počítají podle stejných pravidel:
---  * použije se celý poslední snímek vah produktu k datu ocenění
---    (ne poslední řádek každé položky, jinak by zůstaly položky,
---    které novější factsheet už neobsahuje),
---  * součet vah 99 % a víc se dorovná na 100 % (zaokrouhlení factsheetu),
---  * součet pod 99 % a produkty bez vah jdou zbytkem do „Nezařazeno“,
---  * třída se odvozuje z vah podtříd (product_subclass_weights).
--- share = podíl držby v položce (podíly jedné držby a dimenze dají 1),
--- value_czk = share × hodnota držby. Vrací i prodané produkty (hodnota 0),
--- aby šly rozdělit jejich zisky; parent_code = u podtřídy kód její třídy.
--- Vychází z rpt_portfolio_products, proto platí stav posledního přepočtu.
--- p_client_ids: NULL = všichni klienti, jinak jen vyjmenovaní.
+-- Split of holdings into regions, currencies, classes and subclasses.
 -- ---------------------------------------------------------
-DROP FUNCTION IF EXISTS holding_allocation(BIGINT[]);   -- změna vracených sloupců
+DROP FUNCTION IF EXISTS holding_allocation(BIGINT[]);
 CREATE FUNCTION holding_allocation(p_client_ids BIGINT[] DEFAULT NULL)
 RETURNS TABLE (advisor_id BIGINT, client_id BIGINT, account_product_id BIGINT,
                product_id BIGINT, as_of_date DATE, dimension TEXT, item_code TEXT,
                item_name TEXT, parent_code TEXT, sort_order INT, share NUMERIC,
                value_czk NUMERIC)
 LANGUAGE sql STABLE
-SET search_path = pg_catalog, pg_temp AS $$     -- public záměrně chybí, vše je kvalifikované
+SET search_path = pg_catalog, pg_temp AS $$
     WITH base AS (
         SELECT r.advisor_id, r.client_id, r.account_product_id, r.product_id,
                r.as_of_date, coalesce(r.end_value, 0) AS end_value
@@ -1063,8 +884,6 @@ SET search_path = pg_catalog, pg_temp AS $$     -- public záměrně chybí, vš
         JOIN public.product_subclasses s ON s.id = x.product_subclass_id
         JOIN public.product_classes    k ON k.id = s.product_class_id
         UNION ALL
-        -- název s třídou, protože „Nezařazeno“ má každá třída;
-        -- pořadí: nejdřív podle třídy, uvnitř třídy podle podtřídy
         SELECT 'subclass', x.product_id, x.as_of_date,
                s.code, k.name || ' – ' || s.name, k.code::text,
                k.sort_order * 100 + s.sort_order, x.weight
@@ -1072,7 +891,7 @@ SET search_path = pg_catalog, pg_temp AS $$     -- public záměrně chybí, vš
         JOIN public.product_subclasses s ON s.id = x.product_subclass_id
         JOIN public.product_classes    k ON k.id = s.product_class_id
     ),
-    snap AS (           -- datum platného snímku vah pro každou držbu a dimenzi
+    snap AS (
         SELECT b.*, d.dimension,
                (SELECT max(w.as_of_date) FROM w
                 WHERE w.product_id = b.product_id
@@ -1093,13 +912,12 @@ SET search_path = pg_catalog, pg_temp AS $$     -- public záměrně chybí, vš
               AND w.as_of_date = s.weight_date
     ),
     parts AS (
-        -- zařazená část
         SELECT advisor_id, client_id, account_product_id, product_id, as_of_date, end_value,
                dimension, item_code, item_name, parent_code, sort_order,
                weight / CASE WHEN weight_sum >= 0.99 THEN weight_sum ELSE 1 END AS share
         FROM picked
         UNION ALL
-        -- zbytek do 100 % a držby bez vah
+        -- Unclassified remainder
         SELECT s.advisor_id, s.client_id, s.account_product_id, s.product_id, s.as_of_date,
                s.end_value, s.dimension, 'unclassified', 'Nezařazeno', NULL, 9999,
                CASE WHEN coalesce(t.weight_sum, 0) >= 0.99 THEN 0
@@ -1120,12 +938,7 @@ $$;
 
 
 -- ---------------------------------------------------------
--- Přestavění výstupů pro BI z posledních spočítaných metrik.
--- Do výstupů jdou jen produkty s is_in_portfolio a aktivní klienti:
--- vybírá je rpt_portfolio_products a ostatní výstupy se staví z jeho řádků
--- (problémy držeb z account_product_issues se stejným výběrem).
--- p_client_ids: NULL = všichni klienti, jinak jen vyjmenovaní (výstupy
--- jednoho klienta na ostatních nezávisí; prázdné pole = nikdo).
+-- Rebuild of the BI outputs.
 -- ---------------------------------------------------------
 CREATE OR REPLACE PROCEDURE refresh_reports(p_client_ids BIGINT[] DEFAULT NULL)
 LANGUAGE plpgsql
@@ -1133,7 +946,6 @@ SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
     PERFORM public.assert_refresh_allowed();
 
-    -- Jeden zápis do výstupů v jednu chvíli (viz Souběh v záhlaví).
     LOCK TABLE public.rpt_portfolio_products IN SHARE ROW EXCLUSIVE MODE;
 
     DELETE FROM rpt_portfolio_products   WHERE p_client_ids IS NULL OR client_id = ANY (p_client_ids);
@@ -1146,7 +958,7 @@ BEGIN
     DELETE FROM rpt_client_liabilities   WHERE p_client_ids IS NULL OR client_id = ANY (p_client_ids);
     DELETE FROM rpt_client_net_worth     WHERE p_client_ids IS NULL OR client_id = ANY (p_client_ids);
 
-    -- 1) Produkty v portfoliích
+    -- Products
     INSERT INTO rpt_portfolio_products (
         advisor_id, client_id, client_name, account_id, account_name, bucket_name,
         account_product_id, product_id, product_title, isin,
@@ -1193,7 +1005,6 @@ BEGIN
         l.xirr,
         l.twr,
         l.twr_annualized,
-        -- období: částky podílem klienta, výnosnost beze změny
         l.initial_value_1y * ao.ownership_share, l.net_deposits_1y * ao.ownership_share,
         l.income_1y * ao.ownership_share, l.gain_1y * ao.ownership_share,
         l.twr_1y, l.xirr_1y,
@@ -1212,12 +1023,10 @@ BEGIN
     JOIN products          p  ON p.id  = ap.product_id
     LEFT JOIN buckets      b  ON b.id  = ap.bucket_id
     WHERE ap.is_in_portfolio
-      AND c.is_active                    -- archivovaní klienti se vynechávají
+      AND c.is_active
       AND (p_client_ids IS NULL OR c.id = ANY (p_client_ids));
 
-    -- 2) Časové řady a souhrn portfolia. Události každé držby se načtou
-    --    jednou (k datu jejích posledních metrik, částky podílem klienta)
-    --    a použijí se pro řadu produktu, řadu portfolia i souhrn.
+    -- Time series and portfolio summary
     WITH holdings AS (
         SELECT r.advisor_id, r.client_id, r.client_name, r.account_name, r.product_title,
                r.currency_code, r.account_product_id,
@@ -1257,7 +1066,6 @@ BEGIN
         CROSS JOIN LATERAL calc_timeseries(p.events) s
         RETURNING 1
     ),
-    -- souhrn: částky za celé období jako součty detailu (sedí s ním)
     agg AS (
         SELECT
             r.advisor_id,
@@ -1315,19 +1123,7 @@ BEGIN
     LEFT JOIN portfolios p ON p.client_id = a.client_id AND p.currency_code = a.currency_code
     LEFT JOIN LATERAL calc_returns_wide(p.events) t ON TRUE;
 
-    -- 3) Alokace podle regionů, měn, tříd a podtříd (jen CZK) a výnosnost
-    --    každé položky. Podíl každé držby v položce počítá holding_allocation()
-    --    (prodané produkty podle posledního složení). Položka se počítá jako
-    --    malé portfolio, stejně jako souhrn portfolia v kroku 2:
-    --    * částky za celé období = součet částek produktů × podíl
-    --      (částky položek jedné dimenze dají dohromady souhrn portfolia),
-    --    * výnosnost a období 1, 3 a 5 let = calc_returns_wide nad událostmi
-    --      držeb, jejichž částky se vynásobí podílem držby v položce,
-    --    * položka končí ve stejný den jako portfolio klienta (nulové ocenění
-    --      pomocné držby 0 na jeho konci), takže období 1, 3 a 5 let pokrývají
-    --      stejné dny jako souhrn, i u položky jen z prodaných produktů.
-    --    Výnos produktu tak připadne všem jeho částem stejným dílem; přesný
-    --    je jen u produktu, který leží celý v jedné položce.
+    -- Allocation and its returns
     INSERT INTO rpt_client_allocation (
         advisor_id, client_id, client_name, dimension, item_code, item_name, parent_code, sort_order,
         value_czk, weight, as_of_date,
@@ -1346,7 +1142,7 @@ BEGIN
          AND r.account_product_id = a.account_product_id
          AND r.currency_code = 'CZK'
     ),
-    holdings AS (       -- události každé držby jednou, částky podílem klienta
+    holdings AS (
         SELECT r.client_id, r.account_product_id,
                ARRAY(SELECT (e.holding_id, e.event_date, e.kind,
                              e.amount * r.ownership_share)::holding_event
@@ -1357,7 +1153,7 @@ BEGIN
         WHERE r.currency_code = 'CZK'
           AND (p_client_ids IS NULL OR r.client_id = ANY (p_client_ids))
     ),
-    ends AS (           -- poslední den portfolia klienta = konec všech období
+    ends AS (
         SELECT r.client_id, max(r.end_value_date) AS end_date
         FROM rpt_portfolio_products r
         WHERE r.currency_code = 'CZK'
@@ -1408,9 +1204,7 @@ BEGIN
            ON v.client_id = i.client_id AND v.dimension = i.dimension AND v.item_code = i.item_code
     LEFT JOIN LATERAL calc_returns_wide(v.events) t ON TRUE;
 
-    -- 4) Problémy držeb (account_product_issues z refresh_metrics): chyby
-    --    i upozornění, po klientech a se jmény. Stejný výběr jako produkty
-    --    v kroku 1: jen produkty s is_in_portfolio a aktivní klienti.
+    -- Holding issues
     INSERT INTO rpt_calc_issues (
         advisor_id, client_id, client_name, account_id, account_name,
         account_product_id, product_id, product_title, currency_code, as_of_date,
@@ -1428,8 +1222,7 @@ BEGIN
       AND c.is_active
       AND (p_client_ids IS NULL OR c.id = ANY (p_client_ids));
 
-    -- 5) Ostatní majetek: poslední ocenění do data výpočtu, jinak pořizovací
-    --    cena. Přepočet kurzem ke dni ocenění, částka podílem klienta.
+    -- Other assets
     INSERT INTO rpt_client_assets (
         advisor_id, client_id, client_name, asset_id, currency_code, as_of_date, title,
         asset_class_name, asset_subclass_name, is_investment, ownership_share,
@@ -1466,7 +1259,7 @@ BEGIN
     WHERE c.is_active
       AND (p_client_ids IS NULL OR c.id = ANY (p_client_ids));
 
-    -- 6) Dluhy: poslední zůstatek do data výpočtu, jinak jistina.
+    -- Liabilities
     INSERT INTO rpt_client_liabilities (
         advisor_id, client_id, client_name, liability_id, currency_code, as_of_date, title,
         liability_type_name, ownership_share, balance, balance_date, balance_source)
@@ -1500,8 +1293,7 @@ BEGIN
     WHERE c.is_active
       AND (p_client_ids IS NULL OR c.id = ANY (p_client_ids));
 
-    -- 7) Čisté jmění = držby v portfoliu + ostatní majetek - dluhy.
-    --    Položky bez kurzu (hodnota NULL) v součtech chybí, viz unconverted_count.
+    -- Net worth
     INSERT INTO rpt_client_net_worth (
         advisor_id, client_id, client_name, currency_code, as_of_date,
         investments_value, assets_value, liabilities_value, net_worth,
@@ -1540,8 +1332,7 @@ $$;
 
 
 -- ---------------------------------------------------------
--- Přepočet metrik držeb k datu a přestavění výstupů
--- p_advisor_id: NULL = všichni poradci, jinak jen držby a klienti jednoho.
+-- Recalculation of holding metrics and outputs.
 -- ---------------------------------------------------------
 CREATE OR REPLACE PROCEDURE refresh_metrics(
     p_as_of      DATE    DEFAULT CURRENT_DATE,
@@ -1556,7 +1347,6 @@ DECLARE
 BEGIN
     PERFORM public.assert_refresh_allowed();
 
-    -- Stejný zámek jako refresh_reports: dva přepočty se seřadí za sebe.
     LOCK TABLE public.rpt_portfolio_products IN SHARE ROW EXCLUSIVE MODE;
 
     DELETE FROM account_product_metrics
@@ -1572,7 +1362,7 @@ BEGIN
         initial_value_3y, net_deposits_3y, income_3y, gain_3y, twr_3y, twr_3y_annualized, xirr_3y,
         initial_value_5y, net_deposits_5y, income_5y, gain_5y, twr_5y, twr_5y_annualized, xirr_5y,
         twr_gap)
-    SELECT ap.id, a.advisor_id, p_as_of, p_currency, m.*     -- m.* v pořadí return_metrics
+    SELECT ap.id, a.advisor_id, p_as_of, p_currency, m.*
     FROM account_products ap
     JOIN accounts a ON a.id = ap.account_id
     CROSS JOIN LATERAL calc_account_product_metrics(ap.id, p_as_of, p_currency) m
@@ -1580,9 +1370,7 @@ BEGIN
 
     GET DIAGNOSTICS l_rows = ROW_COUNT;
 
-    -- Problémy držeb (kódy viz reporting.sql): držba, kterou spočítat nešlo,
-    -- nesmí z reportu zmizet beze stopy a výsledek s výhradou musí jít
-    -- poznat. Výstup po klientech rpt_calc_issues z nich staví refresh_reports.
+    -- Holding issues
     DELETE FROM account_product_issues
     WHERE currency_code = p_currency
       AND (p_advisor_id IS NULL OR advisor_id = p_advisor_id);
@@ -1598,13 +1386,12 @@ BEGIN
         JOIN accounts a ON a.id = ap.account_id
         WHERE p_advisor_id IS NULL OR a.advisor_id = p_advisor_id
     ),
-    flows AS (          -- toky do data výpočtu, které do výpočtu vstupují
+    flows AS (
         SELECT f.account_product_id, f.flow_date, ft.direction
         FROM account_product_flows f
         JOIN flow_types ft ON ft.id = f.flow_type_id
         WHERE f.flow_date <= p_as_of AND ft.direction <> 'none'
     )
-    -- Chyba: držba bez metrik, důvod vrací account_product_events
     SELECT h.advisor_id, h.id, p_currency, p_as_of,
            coalesce((SELECT e.kind FROM account_product_events(h.id, p_as_of, p_currency) e
                      WHERE e.event_date IS NULL), 'not_calculable'),
@@ -1612,7 +1399,6 @@ BEGIN
     FROM holdings h
     WHERE NOT h.calculated
     UNION ALL
-    -- Ukončená držba bez závěrečného výběru: výpočet dosadil výběr zbývající hodnoty
     SELECT h.advisor_id, h.id, p_currency, p_as_of, 'artificial_withdrawal',
            format('chybí závěrečný výběr, dosazen výběr zbývající hodnoty %s %s k %s (celá držba)',
                   round(e.amount, 2), p_currency, e.event_date)
@@ -1620,7 +1406,6 @@ BEGIN
     CROSS JOIN LATERAL account_product_events(h.id, p_as_of, p_currency) e
     WHERE h.calculated AND h.end_date <= p_as_of AND e.kind = 'artificial_withdrawal'
     UNION ALL
-    -- Toky před převzetím: hodnota převzetí se počítá jako ocenění
     SELECT h.advisor_id, h.id, p_currency, p_as_of, 'flows_before_takeover',
            format('toky před převzetím %s: %s', h.takeover_date, count(*))
     FROM holdings h
@@ -1628,7 +1413,6 @@ BEGIN
     WHERE h.calculated AND h.takeover_value IS NOT NULL AND h.takeover_date <= p_as_of
     GROUP BY h.advisor_id, h.id, h.takeover_date
     UNION ALL
-    -- Výnos u akumulačního produktu: reinvestovaný výnos je už v ocenění
     SELECT h.advisor_id, h.id, p_currency, p_as_of, 'income_on_accumulating',
            format('výnosy u akumulačního produktu: %s', count(*))
     FROM holdings h
@@ -1637,7 +1421,6 @@ BEGIN
     WHERE h.calculated
     GROUP BY h.advisor_id, h.id
     UNION ALL
-    -- XIRR bez řešení v období, které jinak spočítat šlo
     SELECT m.advisor_id, m.account_product_id, p_currency, p_as_of, 'xirr_not_found',
            'období: ' || concat_ws(', ',
                CASE WHEN m.xirr    IS NULL AND m.end_value_date > m.start_date THEN 'celé' END,
@@ -1669,7 +1452,6 @@ BEGIN
     IF p_advisor_id IS NULL THEN
         CALL refresh_reports();
     ELSE
-        -- prázdné pole (poradce bez klientů) = nikdo, NULL by znamenalo všechny
         SELECT coalesce(array_agg(c.id), '{}'::bigint[]) INTO l_clients
         FROM clients c
         WHERE c.advisor_id = p_advisor_id;
@@ -1680,17 +1462,12 @@ $$;
 
 
 -- ---------------------------------------------------------
--- Přepočet na vyžádání pro přihlášeného poradce (volá API po zadání dat).
--- Spočítá k dnešku jen jeho držby a přestaví jen výstupy jeho klientů,
--- cizí data nečte ani nepřepisuje.
--- SECURITY DEFINER: API do výstupních tabulek zapisovat nesmí. Poradce se
--- bere z přihlášení (current_advisor_id), nejde zadat parametrem. Role pro
--- BI funkci použít nemůže.
+-- Recalculation for the signed-in advisor, called by the API.
 -- ---------------------------------------------------------
 CREATE OR REPLACE FUNCTION refresh_my_reports(p_currency CHAR(3) DEFAULT 'CZK')
 RETURNS void
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp AS $$     -- public záměrně chybí, vše je kvalifikované
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     l_advisor BIGINT;
 BEGIN
@@ -1705,8 +1482,6 @@ BEGIN
         RAISE EXCEPTION 'Neznámá měna' USING ERRCODE = 'P0002';
     END IF;
 
-    -- Na běžící noční přepočet nečekat donekonečna: API vrátí 503 a klient
-    -- požadavek zopakuje.
     IF current_setting('lock_timeout') = '0' THEN
         PERFORM set_config('lock_timeout', '30s', true);
     END IF;
@@ -1717,21 +1492,15 @@ $$;
 
 
 -- ---------------------------------------------------------
--- Archivace / obnovení klienta (clients.is_active) se ve výstupech
--- projeví hned, ne až při dalším přepočtu:
---  * archivace: výstupy klienta se smažou (ostatní klienty neovlivní),
---  * obnovení: přestaví se výstupy jen obnovených klientů.
--- SECURITY DEFINER: API výstupní tabulky jen čte. Triggerovou funkci
--- nelze volat přímo. Trigger na úrovni příkazu: hromadná změna = jeden běh.
+-- Archiving or restoring a client updates the outputs at once.
 -- ---------------------------------------------------------
 CREATE OR REPLACE FUNCTION clients_active_changed() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp AS $$     -- public záměrně chybí, vše je kvalifikované
+SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     l_archived BIGINT[];
     l_restored BIGINT[];
 BEGIN
-    -- Běžná změna klienta (jméno, kontakt): nic dalšího se neděje.
     IF NOT EXISTS (SELECT 1 FROM new_rows n JOIN old_rows o ON o.id = n.id
                    WHERE o.is_active <> n.is_active) THEN
         RETURN NULL;
@@ -1743,8 +1512,6 @@ BEGIN
     FROM new_rows n
     JOIN old_rows o ON o.id = n.id;
 
-    -- Stejný zámek jako přepočet, vždy jako první: mazání při archivaci se
-    -- s běžícím přepočtem seřadí a nemůže s ním uváznout.
     IF current_setting('lock_timeout') = '0' THEN
         PERFORM set_config('lock_timeout', '30s', true);
     END IF;

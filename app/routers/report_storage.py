@@ -1,4 +1,4 @@
-"""Report layouts, reusable templates and finished (immutable) reports."""
+"""Report layouts, templates and saved reports."""
 import base64
 import binascii
 import os
@@ -25,8 +25,6 @@ from app.services import reporting
 router = APIRouter(tags=["Report Storage"], dependencies=[Depends(get_current_user)])
 
 MAX_PDF_BYTES = 20 * 1024 * 1024
-# PDFs live in the database. Total size of the PDFs one advisor may keep;
-# 0 = unlimited.
 PDF_QUOTA_BYTES = int(os.getenv("REPORT_STORAGE_LIMIT_MB", "1024")) * 1024 * 1024
 
 
@@ -47,7 +45,7 @@ def read_layout(client_id: int, db: Session = Depends(get_db)):
 
 @router.put("/clients/{client_id}/report-layout", response_model=LayoutResponse)
 def save_layout(client_id: int, data: LayoutRequest, db: Session = Depends(get_db)):
-    get_client(db, client_id, lock=True)      # serializes concurrent saves of one client
+    get_client(db, client_id, lock=True)
     obj = db.query(ClientReportLayout).filter(
         ClientReportLayout.client_id == client_id,
         ClientReportLayout.advisor_id == db.info["advisor_id"],
@@ -142,9 +140,7 @@ def summary_columns():
 
 
 def capture_source_data(db, client_id, currency):
-    """What the database outputs say about the client right now. Stored with
-    the report so that it documents the calculated numbers independently of
-    the document sent by the frontend (time series are left out for size)."""
+    """Current database outputs of the client, stored with the report."""
     def one(schema, row):
         return None if row is None else schema.model_validate(row).model_dump(mode="json")
 
@@ -231,14 +227,11 @@ def download_report_pdf(client_id: int, report_id: int, db: Session = Depends(ge
 
 @router.get("/saved-reports/deletions", response_model=list[ReportDeletionResponse])
 def list_report_deletions(page: Page = Depends(), db: Session = Depends(get_db)):
-    """Trace of deleted reports (also of deleted clients): what existed and
-    when it was removed. Identifiers, dates and fingerprints only."""
+    """Record of deleted reports."""
     query = db.query(ClientReportDeletion).filter(ClientReportDeletion.advisor_id == db.info["advisor_id"])
     return paginate(query, page, ClientReportDeletion.deleted_at.desc(), ClientReportDeletion.report_id.desc())
 
 
-# Finished reports are immutable: there is no update endpoint (and no UPDATE policy).
-# A deleted report leaves a row in client_report_deletions (database trigger).
 @router.delete("/clients/{client_id}/saved-reports/{report_id}")
 def delete_report(client_id: int, report_id: int, db: Session = Depends(get_db)):
     deleted = report_query(db, client_id).filter(ClientReport.id == report_id).delete(synchronize_session=False)

@@ -20,8 +20,6 @@ router = APIRouter(tags=["Liabilities"], dependencies=[Depends(get_current_user)
 
 
 def check_dates(obj):
-    # Checked on the resulting record, so that a PATCH of one date is compared
-    # with the other date already stored.
     for field in ("maturity_date", "fixation_end_date"):
         value = getattr(obj, field)
         if obj.start_date is not None and value is not None and value < obj.start_date:
@@ -94,7 +92,6 @@ def replace_owners(
     data: Annotated[list[OwnerShare], Body(min_length=1, max_length=100)],
     db: Session = Depends(get_db),
 ):
-    # Whole list at once: transfers and re-splits without an intermediate state.
     rows = replace_ownerships(
         db, LiabilityOwnership, LiabilityOwnership.liability_id, liability_id, data,
         lambda: get_owned_record(db, Liability, liability_id, lock=True),

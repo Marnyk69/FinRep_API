@@ -1,5 +1,5 @@
 -- =========================================================
--- Uživatelé
+-- Users
 -- =========================================================
 CREATE TABLE users (
     id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -11,21 +11,19 @@ CREATE TABLE users (
 
 
 -- =========================================================
--- Měny a kurzy
+-- Currencies and exchange rates
 -- =========================================================
 CREATE TABLE currencies (
-    code       CHAR(3) PRIMARY KEY,           -- ISO 4217: CZK, EUR, USD
+    code       CHAR(3) PRIMARY KEY,
     name       TEXT NOT NULL,
-    minor_unit SMALLINT NOT NULL DEFAULT 2,   -- počet desetinných míst
+    minor_unit SMALLINT NOT NULL DEFAULT 2,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
--- Kurz jako na kurzovním lístku ČNB: 1 jednotka měny = rate Kč.
--- Koruna je základ, kurz nemá (přepočet viz calc.sql).
 CREATE TABLE exchange_rates (
     currency_code CHAR(3) NOT NULL REFERENCES currencies(code),
     rate_date     DATE    NOT NULL,
-    rate          NUMERIC NOT NULL CHECK (rate > 0),  -- Kč za 1 jednotku měny
+    rate          NUMERIC NOT NULL CHECK (rate > 0),
     source        VARCHAR(50),
     created_at    timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (currency_code, rate_date),
@@ -34,7 +32,7 @@ CREATE TABLE exchange_rates (
 
 
 -- =========================================================
--- Sdílené číselníky (upravuje jen admin)
+-- Shared dictionaries
 -- =========================================================
 CREATE TABLE account_types (
     id                BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -45,7 +43,7 @@ CREATE TABLE account_types (
 
 CREATE TABLE product_classes (
     id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    code       varchar(50) NOT NULL UNIQUE,   -- 'equity', 'bonds', 'cash', 'commodities'
+    code       varchar(50) NOT NULL UNIQUE,
     name       TEXT NOT NULL,
     sort_order INT,
     created_at timestamptz NOT NULL DEFAULT now()
@@ -53,7 +51,7 @@ CREATE TABLE product_classes (
 
 CREATE TABLE regions (
     id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    code       varchar(50) NOT NULL UNIQUE,   -- 'north_america', 'europe', 'em', 'other'
+    code       varchar(50) NOT NULL UNIQUE,
     name       TEXT NOT NULL,
     sort_order INT,
     created_at timestamptz NOT NULL DEFAULT now()
@@ -61,7 +59,7 @@ CREATE TABLE regions (
 
 CREATE TABLE asset_classes (
     id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    code       TEXT NOT NULL UNIQUE,   -- 'real_estate', 'luxury_goods'
+    code       TEXT NOT NULL UNIQUE,
     name       TEXT NOT NULL,
     sort_order INT,
     created_at timestamptz NOT NULL DEFAULT now()
@@ -70,7 +68,7 @@ CREATE TABLE asset_classes (
 CREATE TABLE asset_subclasses (
     id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     asset_class_id BIGINT NOT NULL REFERENCES asset_classes(id),
-    code           TEXT NOT NULL UNIQUE,      -- 'house', 'land', 'wine'
+    code           TEXT NOT NULL UNIQUE,
     name           TEXT NOT NULL,
     is_investment  BOOLEAN NOT NULL DEFAULT TRUE,
     sort_order     INT,
@@ -80,20 +78,15 @@ CREATE TABLE asset_subclasses (
 
 CREATE TABLE liability_types (
     id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    code       TEXT NOT NULL UNIQUE,   -- 'mortgage', 'consumer_loan', 'leasing'
+    code       TEXT NOT NULL UNIQUE,
     name       TEXT NOT NULL,
     sort_order INT,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 
--- direction: jak tok vstupuje do výpočtu výnosnosti (calc.sql) – vklad,
--- výběr, závěrečný výběr (final_withdrawal: vypořádání prodeje, ukončí
--- držbu), výnos (kupón, dividenda), nebo vůbec (none, např. poplatek
--- strhnutý z držby, který už je v ocenění). Bez výchozí hodnoty: každý nový
--- druh toku se musí zařadit, výpočet žádný tiše neignoruje.
 CREATE TABLE flow_types (
     id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    code       TEXT NOT NULL UNIQUE,   -- 'deposit', 'withdrawal' etc..
+    code       TEXT NOT NULL UNIQUE,
     name       TEXT NOT NULL,
     direction  TEXT NOT NULL CHECK (direction IN ('deposit', 'withdrawal', 'final_withdrawal', 'income', 'none')),
     sort_order INT,
@@ -102,10 +95,7 @@ CREATE TABLE flow_types (
 
 
 -- =========================================================
--- Hybridní katalogy
--- advisor_id NULL     = sdílený záznam (upravuje admin)
--- advisor_id NOT NULL = soukromý záznam poradce
--- Unikátnost řeší částečné indexy v sekci Indexy
+-- Catalogues shared or private to an advisor
 -- =========================================================
 CREATE TABLE institutions (
     id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -129,40 +119,36 @@ CREATE TABLE products (
     advisor_id             BIGINT REFERENCES users(id),
     title                  TEXT NOT NULL,
     isin                   CHAR(12) CHECK (isin ~ '^[A-Z]{2}[A-Z0-9]{9}[0-9]$'),
-    ticker                 TEXT,                                   -- akcie, ETF, krypto
+    ticker                 TEXT,
     product_class_id       BIGINT NOT NULL REFERENCES product_classes(id),
-    producer_id            BIGINT REFERENCES institutions(id),     -- správce / emitent
+    producer_id            BIGINT REFERENCES institutions(id),
     currency_code          CHAR(3) NOT NULL REFERENCES currencies(code),
     is_currency_hedged     BOOLEAN NOT NULL DEFAULT FALSE,
     strategy               TEXT,
     valid_from             DATE,
     valid_to               DATE,
 
-    -- parametry
-    risk_level             SMALLINT CHECK (risk_level BETWEEN 1 AND 7),  -- SRI
+    risk_level             SMALLINT CHECK (risk_level BETWEEN 1 AND 7),
     min_horizon_years      NUMERIC  CHECK (min_horizon_years >= 0),
     lock_up_years          NUMERIC  CHECK (lock_up_years >= 0),
     liquidity_days         SMALLINT CHECK (liquidity_days >= 0),
-    min_investment         NUMERIC  CHECK (min_investment >= 0),   -- v měně produktu
-    distribution_frequency SMALLINT CHECK (distribution_frequency >= 0),  -- výplat ročně, 0 = akumulační
+    min_investment         NUMERIC  CHECK (min_investment >= 0),
+    distribution_frequency SMALLINT CHECK (distribution_frequency >= 0),
     valuation_method       TEXT,
 
-    -- poplatky
     entry_fee              NUMERIC CHECK (entry_fee >= 0),
     management_fee         NUMERIC CHECK (management_fee >= 0),
     performance_fee        NUMERIC CHECK (performance_fee >= 0),
     performance_hurdle     NUMERIC,
     ter                    NUMERIC CHECK (ter >= 0),
 
-    -- Morningstar
     ms_category            TEXT,
     ms_star_rating         SMALLINT CHECK (ms_star_rating BETWEEN 1 AND 5),
     ms_medalist_rating     TEXT CHECK (ms_medalist_rating IN
                                ('Gold', 'Silver', 'Bronze', 'Neutral', 'Negative')),
     ms_esg_globes          SMALLINT CHECK (ms_esg_globes BETWEEN 1 AND 5),
 
-    -- velikost fondu
-    aum                    NUMERIC CHECK (aum >= 0),               -- v měně produktu
+    aum                    NUMERIC CHECK (aum >= 0),
     aum_date               DATE,
 
     created_at             timestamptz NOT NULL DEFAULT now(),
@@ -171,8 +157,6 @@ CREATE TABLE products (
     CHECK (valid_to IS NULL OR valid_from IS NULL OR valid_to >= valid_from)
 );
 
--- Složení produktu podle tříd aktiv je v product_subclass_weights (projection.sql):
--- třída se odvozuje z podtříd.
 
 CREATE TABLE product_region_weights (
     product_id BIGINT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
@@ -194,7 +178,7 @@ CREATE TABLE product_currency_weights (
 
 
 -- =========================================================
--- Data poradce (advisor_id NOT NULL)
+-- Advisor data
 -- =========================================================
 CREATE TABLE clients (
     id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -253,10 +237,10 @@ CREATE TABLE liabilities (
     advisor_id          BIGINT NOT NULL REFERENCES users(id),
     title               TEXT NOT NULL,
     liability_type_id   BIGINT NOT NULL REFERENCES liability_types(id),
-    institution_id      BIGINT REFERENCES institutions(id),   -- věřitel
+    institution_id      BIGINT REFERENCES institutions(id),
     currency_code       CHAR(3) NOT NULL REFERENCES currencies(code),
     principal_amount    NUMERIC NOT NULL CHECK (principal_amount > 0),
-    interest_rate       NUMERIC,                               -- 0.0489 = 4,89 %
+    interest_rate       NUMERIC,
     monthly_payment     NUMERIC,
     start_date          DATE,
     maturity_date       DATE,
@@ -268,7 +252,7 @@ CREATE TABLE liabilities (
 
 
 -- =========================================================
--- Tabulky dědící vlastníka od rodiče (bez advisor_id)
+-- Child tables
 -- =========================================================
 CREATE TABLE account_products (
     id                  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -278,23 +262,20 @@ CREATE TABLE account_products (
     bucket_id           BIGINT REFERENCES buckets(id),
     is_in_portfolio BOOLEAN NOT NULL DEFAULT TRUE,
 
-    -- stav
-    is_managed          BOOLEAN NOT NULL DEFAULT TRUE,    -- ve správě
-    is_in_decumulation  BOOLEAN NOT NULL DEFAULT FALSE,   -- výběrová fáze
+    is_managed          BOOLEAN NOT NULL DEFAULT TRUE,
+    is_in_decumulation  BOOLEAN NOT NULL DEFAULT FALSE,
     is_secured          BOOLEAN NOT NULL DEFAULT FALSE,
     valuation_method    TEXT,
 
-    -- data
-    start_date          DATE,                             -- sjednání
-    takeover_date       DATE,                             -- převzetí do správy
+    start_date          DATE,
+    takeover_date       DATE,
     takeover_value      NUMERIC CHECK (takeover_value >= 0),
     end_date            DATE,
 
-    -- investice
     one_time_investment NUMERIC  CHECK (one_time_investment >= 0),
     regular_investment  NUMERIC  CHECK (regular_investment >= 0),
-    payments_per_year   SMALLINT CHECK (payments_per_year > 0),   -- 12 = měsíčně
-    entry_fee           NUMERIC  CHECK (entry_fee >= 0),          -- sjednaný, může se lišit od ceníku
+    payments_per_year   SMALLINT CHECK (payments_per_year > 0),
+    entry_fee           NUMERIC  CHECK (entry_fee >= 0),
 
     note                TEXT,
     created_at          timestamptz NOT NULL DEFAULT now(),
@@ -339,9 +320,6 @@ CREATE TABLE liability_ownership (
     PRIMARY KEY (liability_id, client_id)
 );
 
--- Ocenění a toky: pravidla pro data, částky a znaménka (stejná jako v API)
--- přidává upgrade.sql, aby platila i pro databázi založenou dřív.
--- Ocenění = hodnota na konci dne, včetně toků toho dne (konvence výpočtu).
 CREATE TABLE account_product_valuations (
     id                 BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     account_product_id BIGINT NOT NULL REFERENCES account_products(id) ON DELETE CASCADE,
@@ -365,16 +343,10 @@ CREATE TABLE account_product_flows (
 );
 
 
--- Přepočet měn (czk_rate, convert_amount) je v calc.sql: ten se spouští
--- opakovaně, takže se změna pravidel přepočtu dostane i do existující databáze.
-
-
 -- =========================================================
--- Indexy
+-- Indexes
 -- =========================================================
 
--- Unikátnost v hybridních katalozích: sdílené záznamy unikátní globálně,
--- soukromé v rámci poradce (indexy zároveň slouží k vyhledání podle advisor_id)
 CREATE UNIQUE INDEX institutions_name_shared_uq
     ON institutions (name) WHERE advisor_id IS NULL;
 CREATE UNIQUE INDEX institutions_name_private_uq
@@ -390,18 +362,13 @@ CREATE UNIQUE INDEX products_isin_shared_uq
 CREATE UNIQUE INDEX products_isin_private_uq
     ON products (advisor_id, isin) WHERE advisor_id IS NOT NULL;
 
--- Účty bez instituce: číslo unikátní v rámci poradce
--- (s institucí to řeší UNIQUE (advisor_id, institution_id, account_number),
---  který zároveň slouží jako index pro accounts.advisor_id)
 CREATE UNIQUE INDEX accounts_account_number_no_institution_uq
     ON accounts (advisor_id, account_number) WHERE institution_id IS NULL;
 
--- advisor_id (RLS)
 CREATE INDEX clients_advisor_id_idx     ON clients (advisor_id);
 CREATE INDEX assets_advisor_id_idx      ON assets (advisor_id);
 CREATE INDEX liabilities_advisor_id_idx ON liabilities (advisor_id);
 
--- Cizí klíče používané v joinech a pravidlech RLS
 CREATE INDEX products_product_class_id_idx   ON products (product_class_id);
 CREATE INDEX products_producer_id_idx        ON products (producer_id);
 CREATE INDEX account_products_account_id_idx ON account_products (account_id);

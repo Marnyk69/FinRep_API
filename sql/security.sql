@@ -1,15 +1,9 @@
--- PostgreSQL 13. Spustit jako vlastník tabulek, po schema.sql, auth.sql a reporting.sql.
--- Oprávnění rolí se nastavují samostatně.
--- app_backend nesmí být vlastníkem tabulek, SUPERUSER, BYPASSRLS ani členem
--- vlastnické role. BI role musí mít pouze SELECT (zejména ne TRUNCATE/DDL).
--- Pravidla níže platí pro poradce přes API i přes BI. Přímý přístup (BI) navíc
--- omezuje upgrade.sql jen na výstupy rpt_* (restriktivní pravidlo api_only).
+-- Row level security (PostgreSQL 13).
+-- Run as the table owner after schema.sql, auth.sql and reporting.sql.
 BEGIN;
 
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS db_role TEXT UNIQUE;
 
--- SECURITY DEFINER musí číst users mimo RLS, jinak by se identita vyhodnocovala
--- rekurzivně. users proto nemá FORCE RLS; vlastníka nikdy nepoužívat pro API/BI.
 DO $$
 BEGIN
     IF NOT pg_has_role(current_user, (SELECT relowner FROM pg_class
@@ -39,9 +33,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
     )
 $$;
 
--- Předautentizační lookup identity: jen app_backend, jen záznam pro daný e-mail.
--- BI role nemůže funkci použít ani nastavením app.user_id nebo SET ROLE.
--- Návratový typ se proti původní verzi mění; hesla jsou v user_credentials.
+-- Login lookup by e-mail, for app_backend only.
 DROP FUNCTION IF EXISTS public.app_login_user(TEXT);
 CREATE OR REPLACE FUNCTION public.app_login_user(p_email TEXT)
 RETURNS TABLE (id BIGINT, is_active BOOLEAN)
@@ -53,22 +45,18 @@ BEGIN
     RETURN QUERY SELECT u.id, u.is_active
                  FROM public.users u
                  JOIN public.user_credentials c ON c.user_id = u.id
-                 WHERE lower(u.email) = lower(p_email);   -- e-mail bez ohledu na velikost písmen
+                 WHERE lower(u.email) = lower(p_email);
 END $$;
 
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS users_self ON public.users;
 CREATE POLICY users_self ON public.users FOR SELECT
     USING (id = (SELECT public.current_advisor_id()));
--- Žádné INSERT/UPDATE/DELETE: is_admin, db_role a aktivaci spravuje
--- vlastník DB mimo API. Poradce si tak nemůže sám zvýšit oprávnění.
 
--- Přihlašovací údaje a tokeny nejsou součástí BI, ani pro jejich vlastníka.
--- Pouze důvěryhodný app_backend je potřebuje ještě před určením app.user_id.
+-- Credentials and tokens are visible to app_backend only.
 DO $$
 DECLARE t TEXT;
 BEGIN
-    -- úklid zdvojených pravidel ze starší verze skriptu (stejná podmínka)
     DROP POLICY IF EXISTS credentials_api_only ON public.user_credentials;
     DROP POLICY IF EXISTS sessions_api_only ON public.user_sessions;
 
@@ -81,8 +69,7 @@ BEGIN
     END LOOP;
 END $$;
 
--- Platí i při administrátorské změně hesla/resetu 2FA přímo v databázi.
--- Poslední použitý TOTP krok ani počítadlo chyb změnu relací nevyvolávají.
+-- Revoke sessions when credentials change.
 CREATE OR REPLACE FUNCTION public.auth_credentials_changed() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
@@ -109,7 +96,7 @@ DROP TRIGGER IF EXISTS auth_credentials_changed ON public.user_credentials;
 CREATE TRIGGER auth_credentials_changed BEFORE UPDATE ON public.user_credentials
     FOR EACH ROW EXECUTE FUNCTION public.auth_credentials_changed();
 
--- Sdílené číselníky: aktivní uživatel čte, admin služby zapisuje.
+-- Shared dictionaries: users read, the service admin writes.
 DO $$
 DECLARE t TEXT;
 BEGIN
@@ -128,7 +115,7 @@ BEGIN
     END LOOP;
 END $$;
 
--- Hybridní katalogy: admin nemá výjimku pro soukromá data jiného poradce.
+-- Shared and private catalogues.
 DO $$
 DECLARE t TEXT;
 BEGIN
@@ -147,8 +134,6 @@ BEGIN
     END LOOP;
 END $$;
 
--- FK kontrola sama RLS nerespektuje. Produkt smí odkazovat jen na instituci
--- stejného poradce nebo sdílenou; sdílený produkt jen na sdílenou instituci.
 DROP POLICY IF EXISTS product_producer_boundary ON public.products;
 CREATE POLICY product_producer_boundary ON public.products AS RESTRICTIVE FOR ALL
     USING (true)
@@ -159,9 +144,7 @@ CREATE POLICY product_producer_boundary ON public.products AS RESTRICTIVE FOR AL
         )
     );
 
--- API/poradce nesmí změnit vlastníka ani zveřejnit soukromý katalog.
--- Vlastník tabulky (nebo role s jeho oprávněním) smí provést správní převod.
--- Záměrně SECURITY INVOKER: current_user musí zůstat volající role.
+-- Keep the owner of a catalogue row.
 CREATE OR REPLACE FUNCTION public.keep_advisor_id() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
@@ -236,7 +219,7 @@ CREATE POLICY account_products_own ON public.account_products FOR ALL
         ))
     );
 
--- Podřízené řádky přes rodiče, včetně obou stran vlastnických vazeb.
+-- Child rows through their parent.
 DO $$
 DECLARE t TEXT; parent TEXT; fk TEXT; condition TEXT;
 BEGIN
@@ -270,8 +253,7 @@ BEGIN
     END LOOP;
 END $$;
 
--- Váhy sdílených produktů upravuje pouze admin, soukromých jejich poradce.
--- (Váhy podtříd product_subclass_weights mají stejné pravidlo v projection.sql.)
+-- Product weights.
 DO $$
 DECLARE t TEXT;
 BEGIN
@@ -293,9 +275,7 @@ BEGIN
     END LOOP;
 END $$;
 
--- Metriky držeb a držby, které spočítat nešly: API pouze čte (BI je nevidí,
--- čte výstupy rpt_*). Přepočet refresh_metrics / refresh_reports spouští
--- vlastník DB (údržba/plánovač), který vidí a přepočítá všechny poradce.
+-- Holding metrics and issues: the API reads only.
 ALTER TABLE public.account_product_metrics ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS metrics_own ON public.account_product_metrics;
 CREATE POLICY metrics_own ON public.account_product_metrics FOR SELECT
@@ -306,7 +286,7 @@ DROP POLICY IF EXISTS issues_own ON public.account_product_issues;
 CREATE POLICY issues_own ON public.account_product_issues FOR SELECT
     USING (advisor_id = (SELECT public.current_advisor_id()));
 
--- Výstupy rpt_*: API i BI čtou řádky svých klientů, zapisuje jen přepočet.
+-- BI outputs: rows of own clients, read only.
 ALTER TABLE public.rpt_portfolio_products ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS rpt_portfolio_products_own ON public.rpt_portfolio_products;
 CREATE POLICY rpt_portfolio_products_own ON public.rpt_portfolio_products FOR SELECT
@@ -332,7 +312,6 @@ DROP POLICY IF EXISTS rpt_client_allocation_own ON public.rpt_client_allocation;
 CREATE POLICY rpt_client_allocation_own ON public.rpt_client_allocation FOR SELECT
     USING (advisor_id = (SELECT public.current_advisor_id()));
 
--- Vynechané držby, ostatní majetek, dluhy a čisté jmění: stejné pravidlo.
 DO $$
 DECLARE t TEXT;
 BEGIN

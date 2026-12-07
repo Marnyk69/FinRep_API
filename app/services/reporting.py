@@ -63,7 +63,6 @@ def get_product_timeseries(
     }).mappings().all()
 
 
-
 def get_allocation(client_id: int, dimension: str | None, db: Session):
     return db.execute(text("""
         SELECT * FROM public.rpt_client_allocation
@@ -124,7 +123,7 @@ def get_net_worth(client_id: int, currency: str, db: Session):
 
 
 def refresh_own_reports(currency: str, db: Session):
-    """Recalculate the logged-in advisor's holdings and rebuild his clients' outputs."""
+    """Recalculate the advisor's holdings and rebuild his clients' outputs."""
     db.execute(text("SELECT public.refresh_my_reports(CAST(:currency AS CHAR(3)))"), {"currency": currency})
     db.commit()
     return db.execute(text("""
@@ -140,12 +139,10 @@ def refresh_own_reports(currency: str, db: Session):
 
 
 def get_projection(client_id: int, db: Session):
-    """Simulated outlook of the client's portfolio as written by the worker."""
+    """Outlook written by the worker."""
     keys = {"client_id": client_id, "advisor_id": db.info["advisor_id"]}
     info = db.execute(text("""
         SELECT i.*,
-               -- recalculate when the portfolio outputs, the proposed split
-               -- or the index returns are newer
                (EXISTS (SELECT 1 FROM public.rpt_client_allocation a
                         WHERE a.client_id = i.client_id AND a.refreshed_at > i.calculated_at)
                 OR EXISTS (SELECT 1 FROM public.client_sim_allocations t

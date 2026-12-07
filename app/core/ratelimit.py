@@ -1,18 +1,4 @@
-"""Limits of login attempts.
-
-1. Per address: LOGIN_RATE_LIMIT attempts in LOGIN_RATE_WINDOW_SECONDS.
-2. Per address and account: LOGIN_ACCOUNT_RATE_LIMIT *failed* attempts in
-   LOGIN_ACCOUNT_RATE_WINDOW_SECONDS. One source therefore gives up long before
-   it could push the account-wide counter in the database to the lock; locking
-   somebody else's account takes several addresses. A successful login clears
-   the counter, so the owner of the account is not slowed down.
-
-Counters live in the memory of each worker process, so the effective limits are
-multiplied by the number of workers. They complement, not replace, a limit on
-the reverse proxy. Behind a proxy set FORWARDED_ALLOW_IPS to the address the
-proxy connects from (see .env.example); otherwise every user appears to come
-from the proxy and shares one counter.
-"""
+"""In-memory rate limits for login attempts and report refreshes."""
 import os
 import threading
 import time
@@ -20,12 +6,11 @@ from collections import defaultdict, deque
 
 from fastapi import HTTPException, Request
 
-LIMIT = int(os.getenv("LOGIN_RATE_LIMIT", "20"))            # attempts; 0 disables the limit
+LIMIT = int(os.getenv("LOGIN_RATE_LIMIT", "20"))
 WINDOW = int(os.getenv("LOGIN_RATE_WINDOW_SECONDS", "300"))
-ACCOUNT_LIMIT = int(os.getenv("LOGIN_ACCOUNT_RATE_LIMIT", "5"))     # failures; 0 disables the limit
+ACCOUNT_LIMIT = int(os.getenv("LOGIN_ACCOUNT_RATE_LIMIT", "5"))
 ACCOUNT_WINDOW = int(os.getenv("LOGIN_ACCOUNT_RATE_WINDOW_SECONDS", "900"))
-# Minimum time between two report recalculations started by one advisor.
-REFRESH_COOLDOWN = int(os.getenv("REPORT_REFRESH_COOLDOWN_SECONDS", "10"))   # 0 disables
+REFRESH_COOLDOWN = int(os.getenv("REPORT_REFRESH_COOLDOWN_SECONDS", "10"))
 
 _attempts = defaultdict(deque)
 _account_failures = defaultdict(deque)
@@ -38,7 +23,7 @@ def client_address(request: Request):
 
 
 def _prune(counters, now, window):
-    if len(counters) > 10000:                                # forget idle keys
+    if len(counters) > 10000:
         for stale in [k for k, v in counters.items() if not v or now - v[-1] > window]:
             del counters[stale]
 
@@ -60,9 +45,7 @@ def limit_login_attempts(request: Request):
 
 
 def check_account_failures(address, email):
-    """Refuse further attempts of one address on one account after too many failures.
-
-    The answer does not depend on whether the account exists."""
+    """Refuse an address after too many failed attempts on one account."""
     if ACCOUNT_LIMIT <= 0:
         return
     now = time.monotonic()

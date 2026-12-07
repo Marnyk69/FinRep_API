@@ -18,7 +18,6 @@ class PasswordRequest(Schema):
 class PasswordChangeRequest(Schema):
     current_password: SecretStr = Field(min_length=1, max_length=1024)
     new_password: SecretStr = Field(min_length=12, max_length=1024)
-    # Required only when two-factor authentication is enabled.
     code: str | None = Field(default=None, min_length=1, max_length=64)
 
 

@@ -1,8 +1,4 @@
-"""Scheduled maintenance: recalculate reporting outputs and remove dead sessions.
-
-The job reads OWNER_DATABASE_URL from .env.owner. The connection must have
-table owner privileges. Restrict CREATE on the public schema to trusted roles.
-"""
+"""Scheduled maintenance: recalculate the reports and remove expired sessions."""
 import argparse
 import os
 import sys
@@ -13,10 +9,9 @@ from pathlib import Path
 import psycopg2
 from dotenv import load_dotenv
 
-LOCK_TIMEOUT = "10min"   # how long to wait for a running refresh / API change
-RETRIES = 3              # deadlock with a concurrent API change: safe to repeat
+LOCK_TIMEOUT = "10min"
+RETRIES = 3
 
-# Roles (other than the owner and superusers) that may create objects in public.
 CREATE_ON_PUBLIC = """
     SELECT r.rolname FROM pg_catalog.pg_roles r
     WHERE pg_catalog.has_schema_privilege(r.oid, 'public', 'CREATE')
@@ -42,18 +37,15 @@ def main():
     if not (len(args.currency) == 3 and args.currency.isascii() and args.currency.isalpha()):
         parser.error("--currency must be a three-letter code")
 
-    # The owner connection has its own file; `.env` is only a fallback for
-    # installations that have not separated it yet.
     load_dotenv(Path(__file__).resolve().parents[1] / ".env.owner")
     load_dotenv()
     url = os.getenv("OWNER_DATABASE_URL")
     if not url:
         sys.exit("Set OWNER_DATABASE_URL (file .env.owner) to the table owner connection")
 
-    # pg_catalog first: an object in public can then never shadow a built-in.
     connection = psycopg2.connect(url, options="-c search_path=pg_catalog,public")
     try:
-        connection.autocommit = True  # the procedure runs in its own transaction
+        connection.autocommit = True
         with connection.cursor() as cur:
             cur.execute("SELECT session_user = 'app_backend'")
             if cur.fetchone()[0]:
@@ -68,8 +60,6 @@ def main():
                     sys.exit(message + " Remove the CREATE right, or pass --allow-public-create.")
                 print("WARNING: " + message, file=sys.stderr)
 
-            # The procedure takes a table lock, so two refreshes never overlap.
-            # A lock held by a read-only (BI) login cannot block it.
             cur.execute("SET lock_timeout = %s", (LOCK_TIMEOUT,))
             for attempt in range(1, RETRIES + 1):
                 try:
@@ -79,11 +69,11 @@ def main():
                     )
                     break
                 except psycopg2.Error as exc:
-                    if exc.pgcode == "55P03":            # lock_not_available
+                    if exc.pgcode == "55P03":
                         sys.exit("Another refresh is still running")
                     if exc.pgcode not in ("40P01", "40001") or attempt == RETRIES:
                         raise
-                    time.sleep(2 * attempt)              # deadlock / serialization failure
+                    time.sleep(2 * attempt)
             cur.execute("""
                 DELETE FROM public.user_sessions
                 WHERE expires_at < now() - interval '1 day'

@@ -19,8 +19,7 @@ def env_flag(name, default=False):
 
 
 connect_args = {"options": "-c search_path=pg_catalog,public"}
-# Optional: require an encrypted connection to the database, e.g. "require"
-# or "verify-full". The same can be written into DATABASE_URL (?sslmode=...).
+# Optional TLS mode for the database connection.
 if os.getenv("DATABASE_SSLMODE", "").strip():
     connect_args["sslmode"] = os.environ["DATABASE_SSLMODE"].strip()
 
@@ -45,7 +44,6 @@ def set_advisor_id(db, user_id):
 
 @event.listens_for(SessionLocal, "after_begin")
 def set_advisor_context(session, transaction, connection):
-    # SET LOCAL ends with the transaction. Reapply it after commit/refresh too.
     connection.execute(
         text("SELECT set_config('app.user_id', :advisor_id, true)"),
         {"advisor_id": str(session.info.get("advisor_id", ""))},
@@ -64,14 +62,11 @@ def get_db():
 
 
 def validate_database_security():
-    # The owner connection bypasses RLS. It belongs to the scheduled refresh
-    # (file .env.owner), never to the API process.
     if os.getenv("OWNER_DATABASE_URL"):
         raise RuntimeError(
             "OWNER_DATABASE_URL is set in the API environment; move it to .env.owner "
             "(used only by scripts/refresh_reports.py)"
         )
-    # RLS cannot protect an application connected as the table owner/superuser.
     with engine.connect() as connection:
         role = connection.execute(text("""
             SELECT session_user AS name, rolsuper, rolbypassrls, rolcreaterole,
@@ -96,9 +91,6 @@ def validate_database_security():
         if unsafe:
             raise RuntimeError("Unsafe database objects (RLS/owner/view): " + ", ".join(unsafe))
 
-        # Whoever may create objects in schema public can plant a function that
-        # the table owner later runs (report refresh, client restore) and so
-        # step around RLS. PostgreSQL 13 grants this right to everyone by default.
         if connection.execute(text(
             "SELECT has_schema_privilege(current_user, 'public', 'CREATE')"
         )).scalar():
@@ -108,8 +100,6 @@ def validate_database_security():
                 raise RuntimeError(message + ", or set ALLOW_PUBLIC_SCHEMA_CREATE=true to start anyway")
             logger.warning("%s. Started anyway because ALLOW_PUBLIC_SCHEMA_CREATE is set.", message)
 
-        # Advisors reach the same database from the internet with BI tools, so
-        # the API connection usually crosses a public network too.
         host = make_url(os.environ["DATABASE_URL"]).host or ""
         encrypted = connection.execute(text(
             "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"

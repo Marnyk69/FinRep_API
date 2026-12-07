@@ -1,14 +1,11 @@
 -- =========================================================
--- Rozvržení reportů, šablony a hotové reporty (PostgreSQL 13)
--- Aditivní, opakovatelná migrace. Spustit jako vlastník tabulek po security.sql.
--- Nespouští se automaticky při startu API a nemění existující záznamy.
---
--- Aplikační role vyžaduje oprávnění k novým tabulkám.
+-- Report layouts, templates and saved reports (PostgreSQL 13).
+-- Run as the table owner after security.sql; safe to rerun.
 -- =========================================================
 BEGIN;
 
 -- ---------------------------------------------------------
--- Rozvržení reportu klienta (jedno na klienta, upravuje se)
+-- Report layout of a client
 -- ---------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.client_report_layouts (
     client_id  BIGINT PRIMARY KEY REFERENCES public.clients(id) ON DELETE CASCADE,
@@ -22,7 +19,7 @@ CREATE INDEX IF NOT EXISTS client_report_layouts_advisor_idx
 
 
 -- ---------------------------------------------------------
--- Šablony reportů poradce (opakovaně použitelná rozvržení)
+-- Report templates of an advisor
 -- ---------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.report_templates (
     id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -37,13 +34,7 @@ CREATE INDEX IF NOT EXISTS report_templates_advisor_idx
 
 
 -- ---------------------------------------------------------
--- Hotové reporty: neměnný snímek k datu
--- document = použité rozvržení i čísla zkopírovaná z výstupů rpt_*
--- (ty se každou noc přestavují, report na ně proto nesmí odkazovat).
--- Upravit nejde (žádné pravidlo pro UPDATE), chybný report jde smazat;
--- po smazání zůstane záznam v client_report_deletions.
--- advisor_id = komu report patří (při převodu klienta se přepisuje),
--- created_by = kdo ho vytvořil (nemění se).
+-- Saved reports: immutable snapshots
 -- ---------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.client_reports (
     id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -51,7 +42,7 @@ CREATE TABLE IF NOT EXISTS public.client_reports (
     advisor_id    BIGINT NOT NULL REFERENCES public.users(id),
     created_by    BIGINT NOT NULL REFERENCES public.users(id),
     title         TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 200),
-    as_of_date    DATE NOT NULL,                  -- k jakému datu jsou čísla
+    as_of_date    DATE NOT NULL,
     currency_code CHAR(3) NOT NULL REFERENCES public.currencies(code),
     document      JSONB NOT NULL CHECK (jsonb_typeof(document) = 'object'),
     pdf           BYTEA CHECK (pdf IS NULL OR octet_length(pdf) <= 20 * 1024 * 1024),
@@ -62,26 +53,17 @@ CREATE INDEX IF NOT EXISTS client_reports_client_idx
 CREATE INDEX IF NOT EXISTS client_reports_advisor_idx
     ON public.client_reports (advisor_id);
 
--- source_data = výstupy rpt_* klienta, které si API při uložení zkopírovalo
--- samo z databáze. document dodává frontend; source_data dokládá, co v tu
--- chvíli spočítala databáze. U starších reportů je NULL.
 ALTER TABLE public.client_reports
     ADD COLUMN IF NOT EXISTS source_data JSONB
         CHECK (source_data IS NULL OR jsonb_typeof(source_data) = 'object');
 
--- Otisk PDF: poradce jím doloží, že soubor předaný klientovi je ten uložený.
 ALTER TABLE public.client_reports
     ADD COLUMN IF NOT EXISTS pdf_sha256 TEXT
         GENERATED ALWAYS AS (encode(sha256(pdf), 'hex')) STORED;
 
 
 -- ---------------------------------------------------------
--- Stopa po smazaných reportech
--- Hotový report jde smazat (chybný záznam) a zmizí i se smazaným klientem.
--- Aby se dalo doložit, že report existoval a kdy byl odstraněn, zapíše se
--- při smazání řádek sem. Neobsahuje osobní údaje, jen identifikátory, data
--- a otisky obsahu. Zapisuje pouze trigger; poradce záznamy jen čte.
--- client_id a advisor_id jsou bez cizího klíče: klient už nemusí existovat.
+-- Record of deleted reports
 -- ---------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.client_report_deletions (
     report_id           BIGINT PRIMARY KEY,
@@ -94,7 +76,7 @@ CREATE TABLE IF NOT EXISTS public.client_report_deletions (
     document_sha256     TEXT NOT NULL,
     pdf_sha256          TEXT,
     deleted_at          TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    deleted_by          BIGINT,                 -- NULL = správce databáze
+    deleted_by          BIGINT,
     deleted_with_client BOOLEAN NOT NULL
 );
 CREATE INDEX IF NOT EXISTS client_report_deletions_advisor_idx
@@ -123,7 +105,7 @@ CREATE TRIGGER client_report_deleted BEFORE DELETE ON public.client_reports
 
 
 -- ---------------------------------------------------------
--- RLS
+-- Row level security
 -- ---------------------------------------------------------
 ALTER TABLE public.client_report_layouts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.report_templates      ENABLE ROW LEVEL SECURITY;
@@ -159,14 +141,13 @@ DROP POLICY IF EXISTS client_reports_delete ON public.client_reports;
 CREATE POLICY client_reports_delete ON public.client_reports FOR DELETE
     USING (advisor_id = (SELECT public.current_advisor_id()));
 
--- Jen čtení; žádné pravidlo pro zápis, řádky vkládá trigger s právy vlastníka.
 DROP POLICY IF EXISTS report_deletions_read ON public.client_report_deletions;
 CREATE POLICY report_deletions_read ON public.client_report_deletions FOR SELECT
     USING (advisor_id = (SELECT public.current_advisor_id()));
 
 
 -- ---------------------------------------------------------
--- Vlastníka mění jen správce (převod klienta)
+-- Only the owner can change the advisor of a row
 -- ---------------------------------------------------------
 DO $$
 DECLARE t TEXT;

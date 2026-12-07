@@ -24,7 +24,7 @@ class ProductClass(Base):
 
 
 class ProductSubclass(Base):
-    """Subclass of a product class; index_series = series it is simulated with (None = not simulated)."""
+    """Subclass of a product class."""
     __tablename__ = "product_subclasses"
     __table_args__ = {"schema": "public"}
 
@@ -90,6 +90,6 @@ class FlowType(Base):
     id = Column(BigInteger, Identity(always=True), primary_key=True)
     code = Column(Text, nullable=False)
     name = Column(Text, nullable=False)
-    direction = Column(Text, nullable=False)    # deposit | withdrawal | final_withdrawal | income | none
+    direction = Column(Text, nullable=False)
     sort_order = Column(Integer, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=text("now()"))

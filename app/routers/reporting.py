@@ -17,7 +17,6 @@ from app.schemas.reporting import (
 from app.services import reporting
 
 router = APIRouter(prefix="/clients", tags=["Reports"], dependencies=[Depends(get_current_user)])
-# Not under a client: the recalculation covers all clients of the advisor.
 refresh_router = APIRouter(tags=["Reports"], dependencies=[Depends(get_current_user)])
 
 
@@ -26,16 +25,14 @@ def refresh_reports(
     currency: str = Query(default="CZK", pattern=r"^[A-Z]{3}$"),
     db: Session = Depends(get_db),
 ):
-    """Recalculate the advisor's own holdings as of today and rebuild the
-    outputs of his clients, so that data entered now can be reported now.
-    The calculation itself stays in the database (public.refresh_my_reports)."""
+    """Recalculate the advisor's holdings and rebuild the outputs of his clients."""
     ratelimit.limit_report_refresh(db.info["advisor_id"])
     try:
         return reporting.refresh_own_reports(currency, db)
     except DBAPIError as exc:
         if getattr(exc.orig, "pgcode", None) == "P0002":
             raise HTTPException(404, "Currency not found") from exc
-        raise                 # lock timeout -> 503 with Retry-After (app/main.py)
+        raise
 
 
 def report_range(date_from: date | None = None, date_to: date | None = None):
@@ -93,14 +90,12 @@ def product_graph(
     return reporting.get_product_timeseries(client_id, account_product_id, currency, *period, db)
 
 
-
 @router.get("/{client_id}/reports/allocation", response_model=list[AllocationResponse])
 def allocation_report(
     client_id: int,
     dimension: Literal["region", "currency", "class", "subclass"] | None = None,
     db: Session = Depends(get_db),
 ):
-    # Values are in CZK; the sum of one dimension equals the client's portfolio value.
     get_client(db, client_id)
     return reporting.get_allocation(client_id, dimension, db)
 
@@ -111,7 +106,6 @@ def calculation_issues(
     currency: str = Query(default="CZK", pattern=r"^[A-Z]{3}$"),
     db: Session = Depends(get_db),
 ):
-    # Holdings in the portfolio that the last calculation had to skip.
     get_client(db, client_id)
     return reporting.get_calc_issues(client_id, currency, db)
 

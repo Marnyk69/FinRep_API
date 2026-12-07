@@ -69,7 +69,6 @@ def update_account_product(
 
 @router.delete("/account-products/{account_product_id}")
 def delete_account_product(account_product_id: int, db: Session = Depends(get_db)):
-    # Ownership belongs to the account. This deletes the holding for every co-owner.
     db.delete(get_account_product(db, account_product_id))
     db.commit()
     return {"detail": "Deleted"}

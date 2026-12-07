@@ -44,14 +44,10 @@ def bulk_create_valuations(
     ]
     db.add_all(objs)
 
-    # Constraint violations are translated centrally (app/main.py): 409 or 422.
-    # The answer is built from the INSERT result before the commit, so no row
-    # is read again one by one.
     db.flush()
     result = [AccountProductValuationResponse.model_validate(obj) for obj in objs]
     db.commit()
     return result
-
 
 
 @router.get(
@@ -65,7 +61,6 @@ def get_valuations(account_product_id: int, page: Page = Depends(), db: Session 
         AccountProductValuation.account_product_id == account_product_id
     )
     return paginate(query, page, AccountProductValuation.valuation_date, AccountProductValuation.id)
-
 
 
 @router.get(
@@ -92,7 +87,6 @@ def get_valuation(
         raise HTTPException(status_code=404, detail="Valuation not found")
 
     return obj
-
 
 
 @router.patch(
@@ -125,7 +119,6 @@ def update_valuation(
     db.refresh(obj)
 
     return obj
-
 
 
 @router.delete(

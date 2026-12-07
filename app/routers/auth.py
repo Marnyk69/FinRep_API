@@ -35,17 +35,13 @@ def login(
     totp_code: str | None = Form(default=None, max_length=64),
     db: Session = Depends(get_db),
 ):
-    # E-mail is matched case-insensitively; NUL cannot be sent to PostgreSQL.
     email = form_data.username.strip().lower()
     password = form_data.password
-    # One address may fail only a few times on one account (existing or not),
-    # so a single source cannot lock somebody else's account.
     source = (ratelimit.client_address(request), email[:320])
     ratelimit.check_account_failures(*source)
     try:
         token = authenticate(db, email, password, totp_code)
     except HTTPException as exc:
-        # A correct password without the second factor is not a failed attempt.
         if exc.status_code == 401 and exc.detail != TWO_FACTOR_REQUIRED:
             ratelimit.record_account_failure(*source)
         raise
@@ -83,7 +79,7 @@ def authenticate(db, email, password, totp_code):
 
 @router.get("/me", response_model=MeResponse)
 def me(response: Response, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """Who is logged in: what the frontend needs to show the right screens."""
+    """Current user."""
     totp_enabled_at = db.query(UserCredential.totp_enabled_at).filter(
         UserCredential.user_id == user.id
     ).scalar()
@@ -121,7 +117,6 @@ def change_password(
         auth.consume_totp(db, credentials, data.code)
     credentials.password_hash = hash_password(new_password)
     auth.reset_failures(credentials)
-    # The DB trigger sets password_changed_at and revokes every existing session.
     db.flush()
     auth.purge_sessions(db, user.id)
     token = auth.issue_session(db, user.id)
@@ -142,7 +137,6 @@ def setup_totp(
     secret = pyotp.random_base32()
     credentials.totp_secret_encrypted = auth.TOTP_CIPHER.encrypt(secret.encode("ascii")).decode("ascii")
     credentials.totp_last_step = None
-    # Do not clear failures here: setup must not bypass the code-attempt limit.
     db.commit()
     no_store(response)
     return {
@@ -167,7 +161,6 @@ def enable_totp(
     auth.consume_totp(db, credentials, data.code)
     credentials.totp_enabled_at = func.clock_timestamp()
     auth.reset_failures(credentials)
-    # The DB trigger revokes existing sessions before the new one is inserted.
     db.flush()
     token = auth.issue_session(db, user.id)
     db.commit()

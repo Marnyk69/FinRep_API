@@ -1,5 +1,4 @@
-# Pinned: SQLAlchemy 2.1 switches the default PostgreSQL driver to psycopg 3,
-# which is not installed here and would stop the API at start-up.
+# SQLAlchemy stays on 2.0: 2.1 defaults to psycopg 3.
 fastapi==0.162.3
 starlette==1.10.0
 pydantic==2.14.3

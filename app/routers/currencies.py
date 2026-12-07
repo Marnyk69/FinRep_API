@@ -76,7 +76,7 @@ def get_rates(
 
 @router.put("/{code}/exchange-rates/{rate_date}", response_model=ExchangeRateResponse, tags=["Exchange Rates"])
 def set_rate(code: CurrencyCode, rate_date: PastDate, data: ExchangeRateRequest, db: Session = Depends(get_db)):
-    """rate = CZK for 1 unit of the currency, as on the ČNB rate list."""
+    """Rate = CZK per unit of the currency."""
     require_admin(db)
     if code == "CZK":
         raise HTTPException(422, "CZK is the base currency and has no exchange rate")

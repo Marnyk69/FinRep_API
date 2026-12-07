@@ -1,5 +1,5 @@
 services:
-  # The local PostgreSQL service uses the local-db profile.
+  # Local PostgreSQL (profile local-db).
   db:
     image: postgres:13
     container_name: fincare_db
@@ -7,19 +7,18 @@ services:
     profiles: ["local-db"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-crm_owner}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}     # required to start PostgreSQL
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: FincareDB
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "127.0.0.1:5432:5432"   # localhost only
+      - "127.0.0.1:5432:5432"
 
   api:
     build: .
     container_name: fincare_api
     restart: always
-    # Pass only the variables the API needs. Keep database owner credentials
-    # (POSTGRES_PASSWORD, OWNER_DATABASE_URL) outside the API container.
+    # No owner credentials in the API container.
     environment:
       DATABASE_URL: ${DATABASE_URL:?Set the app_backend connection}
       TOTP_ENCRYPTION_KEY: ${TOTP_ENCRYPTION_KEY:?Set a persistent Fernet key}
@@ -37,7 +36,6 @@ services:
       ALLOW_PUBLIC_SCHEMA_CREATE: ${ALLOW_PUBLIC_SCHEMA_CREATE:-}
       WORKER_URL: ${WORKER_URL:-http://worker:8001}
       WORKER_TOKEN: ${WORKER_TOKEN:-}
-      # Set DOCKER_FORWARDED_ALLOW_IPS for a trusted proxy on another network.
       FORWARDED_ALLOW_IPS: ${DOCKER_FORWARDED_ALLOW_IPS:-172.16.0.0/12,192.168.0.0/16}
     depends_on:
       db:
@@ -46,8 +44,7 @@ services:
     ports:
       - "127.0.0.1:8080:8000"
 
-  # The worker calculates portfolio projections using the table owner's
-  # connection. The API reaches it over the internal Compose network.
+  # Calculation worker, internal network only.
   worker:
     build:
       context: .
@@ -55,16 +52,14 @@ services:
     container_name: fincare_worker
     restart: always
     env_file:
-      - path: .env.owner        # supplies OWNER_DATABASE_URL, required by the worker
+      - path: .env.owner
         required: false
     environment:
       WORKER_TOKEN: ${WORKER_TOKEN:-}
       PROJECTION_HORIZON_MONTHS: ${PROJECTION_HORIZON_MONTHS:-120}
       PROJECTION_SIMULATIONS: ${PROJECTION_SIMULATIONS:-5000}
       PROJECTION_SEED: ${PROJECTION_SEED:-20260101}
-      # Source of monthly prices for index return imports.
       WORLDBANK_MONTHLY_URL: ${WORLDBANK_MONTHLY_URL:-}
-      # Daily exchange rate updates from the Czech National Bank.
       EXCHANGE_RATES_DAILY: ${EXCHANGE_RATES_DAILY:-true}
       EXCHANGE_RATES_HOUR_UTC: ${EXCHANGE_RATES_HOUR_UTC:-14}
       EXCHANGE_RATES_FROM: ${EXCHANGE_RATES_FROM:-1999}
@@ -75,7 +70,7 @@ services:
     expose:
       - "8001"
 
-  # Maintenance job to recalculate reports and clean up sessions.
+  # Report recalculation and session cleanup.
   refresh:
     build: .
     profiles: ["jobs"]

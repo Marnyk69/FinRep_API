@@ -26,11 +26,8 @@ async def lifespan(app):
     yield
 
 
-# The interactive documentation and the OpenAPI description are public pages.
-# Enable them for local development with API_DOCS=true.
 docs = env_flag("API_DOCS")
 
-# Both /clients and /clients/ are served directly (TrailingSlashMiddleware).
 app = FastAPI(
     title="Financial Advisor API", lifespan=lifespan, redirect_slashes=False,
     docs_url="/docs" if docs else None, redoc_url="/redoc" if docs else None,
@@ -40,11 +37,7 @@ app = FastAPI(
 app.add_middleware(BodyLimitMiddleware, token_is_active=token_is_active)
 app.add_middleware(TrailingSlashMiddleware)
 
-# Browsers may call the API only from the listed origins, e.g.
-# CORS_ORIGINS=https://app.example.com,https://bi.example.com
-# Empty = no cross-origin access (frontend served from the same origin).
-# Added last = outermost, so that 401/413 sent by the middlewares above also
-# carry the CORS headers and the browser can read them.
+# CORS
 cors_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", "").split(",") if origin.strip()]
 if cors_origins:
     app.add_middleware(
@@ -72,7 +65,6 @@ def root():
 
 
 INTEGRITY_ERRORS = {
-    # Do not expose constraint details or values from another advisor's rows.
     "23503": (409, "Record is referenced by other records or refers to a missing record"),
     "23505": (409, "Record with the same key already exists"),
     "23514": (422, "Value violates a database rule"),
@@ -90,7 +82,6 @@ async def integrity_exception_handler(request: Request, exc: IntegrityError):
 
 @app.exception_handler(DataError)
 async def data_exception_handler(request: Request, exc: DataError):
-    # Value out of range, text too long for the column, invalid JSON text...
     return JSONResponse(status_code=422, content={"detail": "Invalid value"})
 
 
@@ -100,7 +91,6 @@ async def database_exception_handler(request: Request, exc: DBAPIError):
     if code == "42501":
         return JSONResponse(status_code=403, content={"detail": "Operation not permitted"})
     if code in ("40P01", "40001", "55P03"):
-        # Deadlock / serialization failure / lock timeout: safe to repeat.
         return JSONResponse(status_code=503, content={"detail": "Conflict with a concurrent change, retry"},
                             headers={"Retry-After": "1"})
     return JSONResponse(status_code=500, content={"detail": "Database operation failed"})
@@ -108,5 +98,4 @@ async def database_exception_handler(request: Request, exc: DBAPIError):
 
 @app.exception_handler(StatementError)
 async def statement_exception_handler(request: Request, exc: StatementError):
-    # A parameter the driver cannot send (e.g. a NUL character in a path/query value).
     return JSONResponse(status_code=422, content={"detail": "Invalid value"})

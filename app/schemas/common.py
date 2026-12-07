@@ -10,22 +10,19 @@ Amount = Annotated[Decimal, Field(allow_inf_nan=False)]
 NonNegative = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
 OwnershipShare = Annotated[Decimal, Field(gt=0, le=1, allow_inf_nan=False)]
 
-MAX_TEXT = 10000            # notes and other free text
-MAX_NAME = 200              # names, titles, codes
-MAX_INTEGER_DIGITS = 24     # amounts
+MAX_TEXT = 10000
+MAX_NAME = 200
+MAX_INTEGER_DIGITS = 24
 MAX_DECIMAL_PLACES = 24
-MAX_BULK = 5000             # rows in one bulk request
+MAX_BULK = 5000
 
-# Text that identifies a record: must not be blank.
 NAME_FIELDS = {"first_name", "last_name", "name", "title", "code", "account_number"}
-# Dates of something that has already happened.
 PAST_DATE_FIELDS = {
     "valuation_date", "flow_date", "balance_date", "birth_date", "purchase_date",
     "opened_at", "takeover_date", "aum_date",
 }
 
 
-# Contact details: checked on input only, older rows stay readable.
 EMAIL_FIELDS = {"email"}
 PHONE_FIELDS = {"phone"}
 EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
@@ -36,7 +33,7 @@ def _check_text(key, value, limited=True):
     if "\x00" in value:
         raise ValueError(f"{key}: text must not contain the NUL character")
     if not limited:
-        return                                   # the field declares its own maximum length
+        return
     if key in EMAIL_FIELDS and (len(value) > 320 or EMAIL_PATTERN.fullmatch(value) is None):
         raise ValueError(f"{key} is not a valid e-mail address (send null to clear it)")
     if key in PHONE_FIELDS and (
@@ -59,9 +56,9 @@ def _check_decimal(key, value):
     try:
         _, digits, exponent = Decimal(text).as_tuple()
     except (InvalidOperation, ValueError):
-        return                                   # the field validation reports it
+        return
     if not isinstance(exponent, int):
-        return                                   # NaN / infinity: rejected by the field
+        return
     if len(digits) + exponent > MAX_INTEGER_DIGITS or -exponent > MAX_DECIMAL_PLACES:
         raise ValueError(
             f"{key}: at most {MAX_INTEGER_DIGITS} integer digits and {MAX_DECIMAL_PLACES} decimal places"
@@ -72,10 +69,9 @@ def _check_date(key, value):
     try:
         parsed = value if isinstance(value, date) else date.fromisoformat(str(value)[:10])
     except ValueError:
-        return                                   # the field validation reports it
+        return
     if parsed.year < 1900 or parsed.year > 2200:
         raise ValueError(f"{key} is outside the supported range")
-    # One day of tolerance for time zones.
     if key in PAST_DATE_FIELDS and parsed > date.today() + timedelta(days=1):
         raise ValueError(f"{key} must not be in the future")
 
@@ -88,8 +84,6 @@ def _past_date(value: date) -> date:
     return value
 
 
-# A date in the URL (exchange rate, product weights) gets the same rules as
-# the dates in request bodies: 1900 or later and not in the future.
 PastDate = Annotated[date, AfterValidator(_past_date)]
 
 
@@ -103,24 +97,19 @@ def contains_nul(value):
     return False
 
 
-# Output models: never validated by the request rules below.
 RESPONSE_SUFFIXES = ("Response", "Summary", "Returns")
 
 
 class Schema(BaseModel):
     model_config = ConfigDict(from_attributes=True, extra="forbid")
 
-    # Fields that must not be negative on input (set by subclasses).
     non_negative_input: ClassVar[frozenset] = frozenset()
-    # Text fields longer than MAX_TEXT by design (an encoded file); their own
-    # max_length applies instead.
     large_text_input: ClassVar[frozenset] = frozenset()
 
     @model_validator(mode="before")
     @classmethod
     def check_request_values(cls, data):
-        # Rules for incoming JSON only. Responses are built from database rows
-        # (not dicts) and must stay readable even for older data.
+        # Rules for request bodies only.
         if type(data) is not dict or cls.__name__.endswith(RESPONSE_SUFFIXES):
             return data
         for key, value in data.items():

@@ -3,7 +3,7 @@ from app.core.database import Base
 
 
 class ProductSubclassWeight(Base):
-    """Share of a subclass in the product (factsheet); the class follows from the subclass."""
+    """Share of a subclass in a product."""
     __tablename__ = "product_subclass_weights"
     __table_args__ = {"schema": "public"}
 

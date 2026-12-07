@@ -13,7 +13,7 @@ router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
 def register_dictionary(path, model, create_schema, update_schema, response_schema):
-    """Shared dictionaries have identical CRUD and require an admin for every write."""
+    """CRUD routes for a shared dictionary."""
     resource = APIRouter(prefix=path, tags=[model.__name__])
 
     def find(db, record_id):

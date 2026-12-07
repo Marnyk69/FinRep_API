@@ -36,8 +36,6 @@ def bulk_create_valuations(
         raise HTTPException(400, "No data provided")
     objs = [AssetValuation(**item.model_dump(), asset_id=asset_id) for item in data]
     db.add_all(objs)
-    # The answer is built from the INSERT result before the commit, so no row
-    # is read again one by one.
     db.flush()
     result = [AssetValuationResponse.model_validate(obj) for obj in objs]
     db.commit()

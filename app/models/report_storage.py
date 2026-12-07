@@ -39,18 +39,15 @@ class ClientReport(Base):
     title = Column(Text, nullable=False)
     as_of_date = Column(Date, nullable=False)
     currency_code = Column(CHAR(3), ForeignKey("public.currencies.code"), nullable=False)
-    # Large columns are loaded only when asked for (detail / PDF download).
     document = deferred(Column(JSONB, nullable=False))
     pdf = deferred(Column(LargeBinary, nullable=True))
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
-    # Database outputs of the client copied by the API when the report was saved.
     source_data = deferred(Column(JSONB, nullable=True))
-    # Fingerprint of the PDF, computed by the database.
     pdf_sha256 = Column(Text, Computed("encode(sha256(pdf), 'hex')", persisted=True), nullable=True)
 
 
 class ClientReportDeletion(Base):
-    """Trace of a deleted report; written by a database trigger only."""
+    """Record of a deleted report."""
     __tablename__ = "client_report_deletions"
     __table_args__ = {"schema": "public"}
 
