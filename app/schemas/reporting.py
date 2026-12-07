@@ -23,6 +23,7 @@ class PeriodReturns(Schema):
     twr_5y: Amount | None
     twr_5y_annualized: Amount | None
     xirr_5y: Amount | None
+    twr_gap: str | None = None
 
 
 class PortfolioProductResponse(PeriodReturns):

@@ -395,7 +395,8 @@ CREATE TYPE return_metrics AS (
     gain_5y           NUMERIC,
     twr_5y            NUMERIC,
     twr_5y_annualized NUMERIC,
-    xirr_5y           NUMERIC
+    xirr_5y           NUMERIC,
+    twr_gap           TEXT
 );
 
 
@@ -587,7 +588,9 @@ RETURNS TABLE (
     income        NUMERIC,
     is_valuation  BOOLEAN,       -- některá držba má ten den bod ocenění (start / ocenění / konec)
     twr           NUMERIC,       -- kumulativní TWR; NULL po dílčí ztrátě >= 100 %
-    drawdown      NUMERIC)       -- index TWR / jeho dosavadní maximum - 1
+    drawdown      NUMERIC,       -- index TWR / jeho dosavadní maximum - 1
+    twr_gaps      INT,
+    gap_start     DATE)
 LANGUAGE plpgsql STABLE AS $$
 #variable_conflict use_column
 DECLARE
@@ -599,9 +602,11 @@ DECLARE
     l_s1     NUMERIC := 0;       -- toky v dílčím období
     l_s2     NUMERIC := 0;       -- toky vážené dny od začátku dílčího období
     l_den    NUMERIC;
+    l_gain   NUMERIC;
     l_r      NUMERIC;
     l_growth NUMERIC := 1;
     l_peak   NUMERIC := 1;
+    l_gaps   INT     := 0;
 BEGIN
     initial_value := 0;
     deposits      := 0;
@@ -654,6 +659,7 @@ BEGIN
         deposits      := deposits      + r.dep;
         withdrawals   := withdrawals   + r.wd;
         income        := income        + r.inc;
+        gap_start     := NULL;
 
         IF l_first THEN
             -- toky prvního dne jsou už v hodnotě na jeho konci
@@ -667,12 +673,18 @@ BEGIN
             l_s2 := l_s2 + l_cf * (r.d - l_t);
 
             IF r.pt THEN                         -- konec dílčího období (Modified Dietz)
-                l_den := l_vprev + l_s1 - l_s2 / (r.d - l_t);
-                IF l_growth IS NOT NULL AND l_den > 0 THEN
-                    l_r := (r.v - l_vprev - l_s1) / l_den;
-                    -- zaokrouhlení drží délku čísla NUMERIC v rozumných mezích
-                    l_growth := CASE WHEN 1 + l_r > 0 THEN round(l_growth * (1 + l_r), 20) END;
-                    l_peak   := greatest(l_peak, l_growth);
+                l_den  := l_vprev + l_s1 - l_s2 / (r.d - l_t);
+                l_gain := r.v - l_vprev - l_s1;
+                IF l_den > 0 THEN
+                    IF l_growth IS NOT NULL THEN
+                        l_r := l_gain / l_den;
+                        -- zaokrouhlení drží délku čísla NUMERIC v rozumných mezích
+                        l_growth := CASE WHEN 1 + l_r > 0 THEN round(l_growth * (1 + l_r), 20) END;
+                        l_peak   := greatest(l_peak, l_growth);
+                    END IF;
+                ELSIF round(l_gain, 2) <> 0 THEN
+                    l_gaps    := l_gaps + 1;
+                    gap_start := l_t;
                 END IF;
                 l_t     := r.d;
                 l_vprev := r.v;
@@ -685,7 +697,8 @@ BEGIN
         value        := r.v;
         is_valuation := r.pt;
         twr          := l_growth - 1;
-        drawdown     := l_growth / l_peak - 1;
+        drawdown     := CASE WHEN l_gaps = 0 THEN l_growth / l_peak - 1 END;
+        twr_gaps     := l_gaps;
         RETURN NEXT;
     END LOOP;
 END
@@ -716,7 +729,7 @@ LANGUAGE sql STABLE AS $$
            round(s.income, 2),
            round(s.initial_value + s.deposits - s.withdrawals, 2),
            round(s.value + s.withdrawals + s.income - s.initial_value - s.deposits, 2),
-           round(s.twr, 10),
+           CASE WHEN s.twr_gaps = 0 THEN round(s.twr, 10) END,
            round(s.drawdown, 10)
     FROM calc_series(p_events) s
     WHERE s.is_valuation
@@ -742,7 +755,8 @@ RETURNS TABLE (
     gain           NUMERIC,
     twr            NUMERIC,      -- kumulativní
     twr_annualized NUMERIC,      -- N let: p.a.; celé období jen >= 1 rok
-    xirr           NUMERIC)      -- p.a.; celé období kratší než rok: kumulativně
+    xirr           NUMERIC,      -- p.a.; celé období kratší než rok: kumulativně
+    twr_gap        TEXT)
 LANGUAGE plpgsql STABLE AS $$
 #variable_conflict use_column
 DECLARE
@@ -753,6 +767,8 @@ DECLARE
     l_wd      NUMERIC[];
     l_inc     NUMERIC[];
     l_twr     NUMERIC[];
+    l_gaps    INT[];
+    l_gs      DATE[];
     n         INT;
     l_y       INT;
     l_p       DATE;
@@ -768,8 +784,9 @@ BEGIN
     SELECT array_agg(s.value_date ORDER BY s.value_date), array_agg(s.value ORDER BY s.value_date),
            array_agg(s.initial_value ORDER BY s.value_date), array_agg(s.deposits ORDER BY s.value_date),
            array_agg(s.withdrawals ORDER BY s.value_date), array_agg(s.income ORDER BY s.value_date),
-           array_agg(s.twr ORDER BY s.value_date)
-    INTO l_d, l_v, l_in, l_dep, l_wd, l_inc, l_twr
+           array_agg(s.twr ORDER BY s.value_date), array_agg(s.twr_gaps ORDER BY s.value_date),
+           array_agg(s.gap_start ORDER BY s.value_date)
+    INTO l_d, l_v, l_in, l_dep, l_wd, l_inc, l_twr, l_gaps, l_gs
     FROM calc_series(p_events) s;
 
     n := coalesce(array_length(l_d, 1), 0);
@@ -809,13 +826,21 @@ BEGIN
         twr            := NULL;
         twr_annualized := NULL;
         xirr           := NULL;
+        twr_gap        := NULL;
 
         IF l_d[n] > l_p THEN
             -- Období kratší než rok se neanualizují (GIPS 2.A.12)
             l_years := CASE WHEN l_y > 0 THEN l_y ELSE (l_d[n] - l_p) / 365.25 END;
 
+            IF l_gaps[n] > l_gaps[l_i0] THEN
+                SELECT string_agg(format('%s až %s', l_gs[g.i], l_d[g.i]), ', ' ORDER BY g.i)
+                INTO twr_gap
+                FROM generate_series(l_i0 + 1, n) AS g(i)
+                WHERE l_gs[g.i] IS NOT NULL;
+            END IF;
+
             -- TWR z indexu: konec / poslední den do začátku období
-            l_growth := (1 + l_twr[n]) / (1 + l_twr[l_i0]);
+            l_growth := CASE WHEN twr_gap IS NULL THEN (1 + l_twr[n]) / (1 + l_twr[l_i0]) END;
             IF l_growth IS NOT NULL THEN
                 twr := round(l_growth - 1, 10);
                 IF l_years >= 1 THEN
@@ -889,7 +914,16 @@ LANGUAGE sql STABLE AS $$
         max(r.gain)                       FILTER (WHERE r.period_years = 5),
         max(r.twr)                        FILTER (WHERE r.period_years = 5),
         max(r.twr_annualized)             FILTER (WHERE r.period_years = 5),
-        max(r.xirr)                       FILTER (WHERE r.period_years = 5)
+        max(r.xirr)                       FILTER (WHERE r.period_years = 5),
+
+        CASE WHEN bool_or(r.twr_gap IS NOT NULL) THEN
+            format('úseky bez vyhodnocení: %s; TWR chybí za období: %s',
+                   max(r.twr_gap) FILTER (WHERE r.period_years IS NULL),
+                   concat_ws(', ', 'celé',
+                       CASE WHEN bool_or(r.twr_gap IS NOT NULL AND r.period_years = 1) THEN '1 rok' END,
+                       CASE WHEN bool_or(r.twr_gap IS NOT NULL AND r.period_years = 3) THEN '3 roky' END,
+                       CASE WHEN bool_or(r.twr_gap IS NOT NULL AND r.period_years = 5) THEN '5 let' END))
+        END
     FROM calc_returns(p_events, '{1,3,5}'::int[]) r
     HAVING count(*) > 0                          -- bez událostí žádný řádek
 $$;
@@ -1121,7 +1155,8 @@ BEGIN
         portfolio_weight, money_multiple, xirr, twr, twr_annualized,
         initial_value_1y, net_deposits_1y, income_1y, gain_1y, twr_1y, xirr_1y,
         initial_value_3y, net_deposits_3y, income_3y, gain_3y, twr_3y, twr_3y_annualized, xirr_3y,
-        initial_value_5y, net_deposits_5y, income_5y, gain_5y, twr_5y, twr_5y_annualized, xirr_5y)
+        initial_value_5y, net_deposits_5y, income_5y, gain_5y, twr_5y, twr_5y_annualized, xirr_5y,
+        twr_gap)
     WITH latest AS (
         SELECT DISTINCT ON (m.account_product_id, m.currency_code) m.*
         FROM account_product_metrics m
@@ -1167,7 +1202,8 @@ BEGIN
         l.twr_3y, l.twr_3y_annualized, l.xirr_3y,
         l.initial_value_5y * ao.ownership_share, l.net_deposits_5y * ao.ownership_share,
         l.income_5y * ao.ownership_share, l.gain_5y * ao.ownership_share,
-        l.twr_5y, l.twr_5y_annualized, l.xirr_5y
+        l.twr_5y, l.twr_5y_annualized, l.xirr_5y,
+        l.twr_gap
     FROM latest l
     JOIN account_products  ap ON ap.id = l.account_product_id
     JOIN accounts          a  ON a.id  = ap.account_id
@@ -1258,7 +1294,8 @@ BEGIN
         money_multiple, xirr, twr, twr_annualized,
         initial_value_1y, net_deposits_1y, income_1y, gain_1y, twr_1y, xirr_1y,
         initial_value_3y, net_deposits_3y, income_3y, gain_3y, twr_3y, twr_3y_annualized, xirr_3y,
-        initial_value_5y, net_deposits_5y, income_5y, gain_5y, twr_5y, twr_5y_annualized, xirr_5y)
+        initial_value_5y, net_deposits_5y, income_5y, gain_5y, twr_5y, twr_5y_annualized, xirr_5y,
+        twr_gap)
     SELECT
         a.advisor_id, a.client_id, a.client_name, a.currency_code, a.as_of_date,
         a.start_date, a.end_value_date, a.oldest_end_value_date,
@@ -1272,7 +1309,8 @@ BEGIN
         t.initial_value_3y, t.net_deposits_3y, t.income_3y, t.gain_3y,
         t.twr_3y, t.twr_3y_annualized, t.xirr_3y,
         t.initial_value_5y, t.net_deposits_5y, t.income_5y, t.gain_5y,
-        t.twr_5y, t.twr_5y_annualized, t.xirr_5y
+        t.twr_5y, t.twr_5y_annualized, t.xirr_5y,
+        t.twr_gap
     FROM agg a
     LEFT JOIN portfolios p ON p.client_id = a.client_id AND p.currency_code = a.currency_code
     LEFT JOIN LATERAL calc_returns_wide(p.events) t ON TRUE;
@@ -1297,7 +1335,8 @@ BEGIN
         money_multiple, xirr, twr, twr_annualized,
         initial_value_1y, net_deposits_1y, income_1y, gain_1y, twr_1y, xirr_1y,
         initial_value_3y, net_deposits_3y, income_3y, gain_3y, twr_3y, twr_3y_annualized, xirr_3y,
-        initial_value_5y, net_deposits_5y, income_5y, gain_5y, twr_5y, twr_5y_annualized, xirr_5y)
+        initial_value_5y, net_deposits_5y, income_5y, gain_5y, twr_5y, twr_5y_annualized, xirr_5y,
+        twr_gap)
     WITH parts AS (
         SELECT a.*, r.client_name, r.start_date, r.initial_value, r.deposits, r.withdrawals,
                r.net_deposits, r.income, r.total_gain
@@ -1362,7 +1401,8 @@ BEGIN
         t.initial_value_3y, t.net_deposits_3y, t.income_3y, t.gain_3y,
         t.twr_3y, t.twr_3y_annualized, t.xirr_3y,
         t.initial_value_5y, t.net_deposits_5y, t.income_5y, t.gain_5y,
-        t.twr_5y, t.twr_5y_annualized, t.xirr_5y
+        t.twr_5y, t.twr_5y_annualized, t.xirr_5y,
+        t.twr_gap
     FROM items i
     LEFT JOIN item_events v
            ON v.client_id = i.client_id AND v.dimension = i.dimension AND v.item_code = i.item_code
@@ -1530,7 +1570,8 @@ BEGIN
         xirr, twr, twr_annualized,
         initial_value_1y, net_deposits_1y, income_1y, gain_1y, twr_1y, xirr_1y,
         initial_value_3y, net_deposits_3y, income_3y, gain_3y, twr_3y, twr_3y_annualized, xirr_3y,
-        initial_value_5y, net_deposits_5y, income_5y, gain_5y, twr_5y, twr_5y_annualized, xirr_5y)
+        initial_value_5y, net_deposits_5y, income_5y, gain_5y, twr_5y, twr_5y_annualized, xirr_5y,
+        twr_gap)
     SELECT ap.id, a.advisor_id, p_as_of, p_currency, m.*     -- m.* v pořadí return_metrics
     FROM account_products ap
     JOIN accounts a ON a.id = ap.account_id
@@ -1610,7 +1651,14 @@ BEGIN
       AND ((m.xirr    IS NULL AND m.end_value_date > m.start_date)
         OR (m.xirr_1y IS NULL AND m.initial_value_1y IS NOT NULL)
         OR (m.xirr_3y IS NULL AND m.initial_value_3y IS NOT NULL)
-        OR (m.xirr_5y IS NULL AND m.initial_value_5y IS NOT NULL));
+        OR (m.xirr_5y IS NULL AND m.initial_value_5y IS NOT NULL))
+    UNION ALL
+    SELECT m.advisor_id, m.account_product_id, p_currency, p_as_of, 'twr_gap', m.twr_gap
+    FROM account_product_metrics m
+    WHERE m.as_of_date = p_as_of
+      AND m.currency_code = p_currency
+      AND (p_advisor_id IS NULL OR m.advisor_id = p_advisor_id)
+      AND m.twr_gap IS NOT NULL;
 
     SELECT count(*) INTO l_skipped
     FROM account_product_issues i

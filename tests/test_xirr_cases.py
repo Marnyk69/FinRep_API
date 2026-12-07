@@ -5,11 +5,13 @@ Each test runs in a transaction that is rolled back, so the shared test data
 stay unchanged."""
 from contextlib import contextmanager
 from decimal import Decimal
+from pathlib import Path
 
 import psycopg2
 import pytest
 
 DIVIDEND, FEE, FINAL = "test-dividend", "test-fee", "test-final"
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @contextmanager
@@ -284,6 +286,88 @@ def test_warnings_for_suspicious_data(admin):
                        WHERE account_product_id = ANY (%s) AND currency_code = 'CZK'""",
                     ([before_takeover, accumulating, no_root],))
         assert cur.fetchone()[0] == 3
+
+
+def twr_periods(cur, ap, as_of="2026-06-30"):
+    cur.execute("""SELECT round(twr, 4), round(twr_1y, 4), round(twr_3y, 4), round(twr_5y, 4), twr_gap,
+                          round(xirr, 4) IS NOT NULL
+                   FROM calc_account_product_metrics(%s, %s, 'CZK')""", (ap, as_of))
+    return cur.fetchone()
+
+
+def test_a_stretch_twr_cannot_evaluate_leaves_out_the_periods_containing_it(admin):
+    with rolled_back(admin) as cur:
+        ap = holding(cur, [("2021-01-01", 1000), ("2021-06-30", 0), ("2021-12-31", 490), ("2025-06-30", 539),
+                           ("2026-06-30", 592.9)],
+                     [("2021-03-01", "withdrawal", 1000), ("2021-12-31", "deposit", 500)])
+        gap = "úseky bez vyhodnocení: 2021-06-30 až 2021-12-31; TWR chybí za období: celé, 5 let"
+        assert twr_periods(cur, ap) == (None, Decimal("0.1"), Decimal("0.21"), None, gap, True)
+        assert issues(cur, ap) == [("warning", "twr_gap", gap)]
+        cur.execute("""SELECT value_date::text, twr, drawdown FROM calc_timeseries(ARRAY(
+                           SELECT e FROM account_product_events(%s, '2026-06-30', 'CZK') e))""", (ap,))
+        assert cur.fetchall() == [("2021-01-01", 0, 0), ("2021-06-30", 0, 0), ("2021-12-31", None, None),
+                                  ("2025-06-30", None, None), ("2026-06-30", None, None)]
+
+
+def test_the_portfolio_states_its_own_gap(admin):
+    with rolled_back(admin) as cur:
+        cur.execute("INSERT INTO clients(advisor_id, first_name, last_name) VALUES (1, 'Gap', 'Portfolio') RETURNING id")
+        client = cur.fetchone()[0]
+        cur.execute("INSERT INTO accounts(advisor_id, account_number, currency_code, institution_id) "
+                    "VALUES (1, 'gap', 'CZK', 2) RETURNING id")
+        account = cur.fetchone()[0]
+        cur.execute("INSERT INTO account_ownership(account_id, client_id) VALUES (%s, %s)", (account, client))
+        cur.execute("UPDATE account_products SET is_in_portfolio = false WHERE account_id = 1")
+        first = holding(cur, [("2021-01-01", 1000), ("2021-12-31", 100), ("2025-06-30", 110), ("2026-06-30", 121)],
+                        [("2021-07-01", "withdrawal", 1200)])
+        second = holding(cur, [(day, 50) for day in ("2021-01-01", "2021-06-30", "2021-12-31", "2025-06-30",
+                                                     "2026-06-30")])
+        cur.execute("UPDATE account_products SET account_id = %s WHERE id IN (%s, %s)", (account, first, second))
+        assert "twr_gap" not in {issue for _, issue, _ in issues(cur, first) + issues(cur, second)}
+        assert twr_periods(cur, first)[0] is not None
+        cur.execute("SELECT round(twr, 4), round(twr_1y, 4), round(twr_3y, 4), twr_5y, twr_gap "
+                    "FROM rpt_portfolio_summary WHERE client_id = %s AND currency_code = 'CZK'", (client,))
+        assert cur.fetchone() == (None, Decimal("0.0688"), Decimal("0.14"), None,
+                                  "úseky bez vyhodnocení: 2021-06-30 až 2021-12-31; TWR chybí za období: celé, 5 let")
+        cur.execute("SELECT value_date::text, twr, drawdown FROM rpt_portfolio_timeseries "
+                    "WHERE client_id = %s AND value_date >= '2021-06-30' ORDER BY value_date", (client,))
+        assert cur.fetchall()[:2] == [("2021-06-30", 0, 0), ("2021-12-31", None, None)]
+        cur.execute("SELECT count(*) FROM rpt_client_allocation WHERE client_id = %s AND twr IS NULL "
+                    "AND twr_gap IS NOT NULL", (client,))
+        allocated = cur.fetchone()[0]
+        cur.execute("SELECT count(*) FROM rpt_client_allocation WHERE client_id = %s", (client,))
+        assert allocated == cur.fetchone()[0]
+
+
+def test_an_older_database_gets_the_twr_gap_warning(admin):
+    old_codes = ("'artificial_withdrawal', 'flows_before_takeover', 'income_on_accumulating', 'xirr_not_found'")
+    with admin.cursor() as cur:
+        cur.execute(f"""ALTER TABLE account_product_issues
+            DROP CONSTRAINT account_product_issues_issue_check,
+            ADD CONSTRAINT account_product_issues_issue_check CHECK (issue IN (
+                'no_data', 'no_valuation', 'missing_rate', 'missing_withdrawal', 'not_calculable', {old_codes})),
+            DROP COLUMN severity,
+            ADD COLUMN severity TEXT GENERATED ALWAYS AS (
+                CASE WHEN issue IN ({old_codes}) THEN 'warning' ELSE 'error' END) STORED""")
+        cur.execute((ROOT / "sql/reporting.sql").read_text(encoding="utf-8-sig"))
+    with rolled_back(admin) as cur:
+        cur.execute("""INSERT INTO account_product_issues(account_product_id, advisor_id, currency_code, as_of_date,
+                                                          issue, detail)
+                       VALUES (1, 1, 'CZK', '2026-06-30', 'twr_gap', 'x') RETURNING severity""")
+        assert cur.fetchone()[0] == "warning"
+
+
+def test_a_stretch_without_capital_and_without_gain_is_not_a_gap(admin):
+    with rolled_back(admin) as cur:
+        ap = holding(cur, [("2024-01-01", 1000), ("2024-06-30", 0), ("2025-01-02", 500), ("2026-06-30", 550)],
+                     [("2024-03-01", "withdrawal", 1000), ("2025-01-02", "deposit", 500)])
+        assert twr_periods(cur, ap)[0] == Decimal("0.1") and twr_periods(cur, ap)[4] is None
+        assert issues(cur, ap) == []
+        cur.execute("""SELECT round(twr, 4), twr_gap FROM calc_returns_wide(ARRAY[
+                           (1, '2024-01-01', 'start', 1000), (1, '2024-06-30', 'withdrawal', 1050),
+                           (1, '2024-06-30', 'end', 0),
+                           (2, '2025-01-02', 'start', 500), (2, '2026-06-30', 'valuation', 550)]::holding_event[])""")
+        assert cur.fetchone() == (Decimal("0.155"), None)
 
 
 # ------------------------------------------------------------ database rules

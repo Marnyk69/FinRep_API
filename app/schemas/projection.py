@@ -42,6 +42,11 @@ class ExcludedPart(Schema):
     reason: Literal["no_series", "short_history"]
 
 
+class MissingTer(Schema):
+    product_id: int
+    title: str
+
+
 class ProjectionInfoResponse(Schema):
     advisor_id: int
     client_id: int
@@ -60,6 +65,7 @@ class ProjectionInfoResponse(Schema):
     fee_current: Amount | None
     fee_target: Amount | None
     has_target: bool
+    missing_ter: list[MissingTer] = []
     calculated_at: datetime
 
 

@@ -6,6 +6,7 @@ import threading
 import time
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 
 import numpy as np
 import psycopg2
@@ -16,6 +17,7 @@ from worker import main as worker_main
 from worker.simulation import Scenario, draw_months, simulate
 
 TOKEN = "worker-test-token-0123456789"
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def checked(response, status=200):
@@ -239,6 +241,60 @@ def test_outlook_end_to_end(api, headers, admin, direct, running_worker, portfol
     assert checked(api.get(path, headers=actor))["info"] is None
     checked(api.patch(f"/clients/{client}", headers=actor, json={"is_active": True}))
     assert len(checked(api.get(path, headers=actor))["current"]) == worker_main.HORIZON + 1
+
+
+def test_outlook_after_costs_needs_the_ter_of_every_simulated_product(api, admin, running_worker, portfolio):
+    actor, path, client, fund = portfolio["auth"], portfolio["path"], portfolio["client"], portfolio["product"]
+
+    def post(url, payload):
+        return checked(api.post(url, headers=actor, json=payload))
+
+    set_returns(admin, "french_europe", [0.01] * 200)
+    checked(api.put(f"/clients/{client}/sim-allocation", headers=actor,
+                    json=[{"product_subclass_id": subclass(admin, "equity_europe"), "weight": "1"}]))
+    land = post("/products", {"title": "Land", "product_class_id": 1, "currency_code": "CZK"})["id"]
+    checked(api.put(f"/products/{land}/subclass-weights/{subclass(admin, 'real_estate_direct')}/2026-01-01",
+                    headers=actor, json={"weight": "1"}))
+    account = checked(api.get(f"/clients/{client}/accounts", headers=actor))[0]["id"]
+    holding = post(f"/accounts/{account}/account-products", {"product_id": land, "currency_code": "CZK"})["id"]
+    post(f"/account-products/{holding}/flows", [
+        {"currency_code": "CZK", "flow_type_id": 1, "flow_date": "2026-02-02", "value": "500"}])
+    post(f"/account-products/{holding}/valuations", [
+        {"currency_code": "CZK", "valuation_date": "2026-09-30", "value": "500"}])
+    checked(api.post("/reports/refresh", headers=actor))
+    known = checked(api.get(path, headers=actor))
+    assert known["detail"] is None and known["info"]["missing_ter"] == []
+    assert "Land" in {item["title"] for item in known["info"]["excluded"]}
+    assert len(known["current"]) == len(known["target"]) == worker_main.HORIZON + 1
+
+    checked(api.patch(f"/products/{fund}", headers=actor, json={"ter": None}))
+    unknown = checked(api.get(path, headers=actor))
+    assert unknown["stale"] is False and unknown["current"] == [] and unknown["target"] == []
+    assert unknown["info"]["missing_ter"] == [{"product_id": fund, "title": "Fund"}]
+    assert (unknown["info"]["fee_current"], unknown["info"]["fee_target"], unknown["info"]["has_target"]) == (
+        None, None, True)
+    assert unknown["detail"] == ("The outlook after costs is not available: the TER of 1 simulated product(s) "
+                                 "is missing (see info.missing_ter)")
+    with admin.cursor() as cur:
+        cur.execute("SELECT count(*) FROM public.rpt_client_projection WHERE client_id = %s", (client,))
+        assert cur.fetchone()[0] == 0
+        cur.execute("SELECT missing_ter, fee_current FROM public.rpt_client_projection_info WHERE client_id = %s",
+                    (client,))
+        assert cur.fetchone() == ([{"product_id": fund, "title": "Fund"}], None)
+
+    checked(api.patch(f"/products/{fund}", headers=actor, json={"ter": "0"}))
+    free = checked(api.get(path, headers=actor))
+    assert free["detail"] is None and free["info"]["missing_ter"] == []
+    assert Decimal(free["info"]["fee_current"]) == Decimal(free["info"]["fee_target"]) == 0
+    assert Decimal(free["current"][-1]["p50"]) == Decimal(str(round(600 * 1.01 ** worker_main.HORIZON, 2)))
+
+    with admin.cursor() as cur:
+        cur.execute("ALTER TABLE public.rpt_client_projection_info DROP COLUMN missing_ter")
+        cur.execute((ROOT / "sql/projection.sql").read_text(encoding="utf-8-sig"))
+        cur.execute("SELECT count(*) FROM public.rpt_client_projection WHERE client_id = %s", (client,))
+        assert cur.fetchone()[0] == 0
+    again = checked(api.get(path, headers=actor))
+    assert again["info"]["missing_ter"] == [] and len(again["current"]) == worker_main.HORIZON + 1
 
 
 def test_worker_accepts_only_the_shared_secret(running_worker, portfolio):

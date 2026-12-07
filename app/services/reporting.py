@@ -150,6 +150,10 @@ def get_projection(client_id: int, db: Session):
                         WHERE a.client_id = i.client_id AND a.refreshed_at > i.calculated_at)
                 OR EXISTS (SELECT 1 FROM public.client_sim_allocations t
                            WHERE t.client_id = i.client_id AND t.updated_at > i.calculated_at)
+                OR EXISTS (SELECT 1 FROM public.account_ownership o
+                           JOIN public.account_products ap ON ap.account_id = o.account_id
+                           JOIN public.products p ON p.id = ap.product_id
+                           WHERE o.client_id = i.client_id AND p.updated_at > i.calculated_at)
                 OR (SELECT max(r.loaded_at) FROM public.index_returns r) > i.calculated_at
                 OR i.has_target <> EXISTS (SELECT 1 FROM public.client_sim_allocations t
                                            WHERE t.client_id = i.client_id)) AS stale
@@ -165,9 +169,14 @@ def get_projection(client_id: int, db: Session):
     def point(row):
         return {key: value for key, value in row.items() if key != "scenario"}
 
+    detail = None
+    if info and info["missing_ter"]:
+        detail = ("The outlook after costs is not available: the TER of "
+                  f"{len(info['missing_ter'])} simulated product(s) is missing (see info.missing_ter)")
     return {
         "info": {k: v for k, v in info.items() if k != "stale"} if info else None,
         "stale": bool(info["stale"]) if info else False,
+        "detail": detail,
         "current": [point(row) for row in rows if row["scenario"] == "current"],
         "target": [point(row) for row in rows if row["scenario"] == "target"],
     }

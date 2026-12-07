@@ -161,7 +161,7 @@ def project_client(cur, client_id):
     # Holdings split into subclasses by the same rules as the reports
     # (calc.sql, holding_allocation); 'unclassified' = no or incomplete weights.
     # Sold products (value 0) only matter for past returns, not for the outlook.
-    cur.execute("""SELECT a.product_id, p.title, coalesce(p.ter, 0), a.as_of_date,
+    cur.execute("""SELECT a.product_id, p.title, p.ter, a.as_of_date,
                           a.item_name, a.value_czk, s.index_series
                    FROM public.holding_allocation(ARRAY[%s]::bigint[]) a
                    JOIN public.products p ON p.id = a.product_id
@@ -194,12 +194,15 @@ def project_client(cur, client_id):
                                  "index returns: " + ", ".join(short))
 
     # Covered part: subclasses with a usable series. Everything else is excluded.
-    covered, excluded, fees = {}, [], 0.0
+    covered, excluded, fees, missing_ter = {}, [], 0.0, {}
     for part in parts:
         value = float(part["value"])
         if part["series"] in usable:
             covered[part["series"]] = covered.get(part["series"], 0.0) + value
-            fees += value * float(part["ter"])
+            if part["ter"] is None:
+                missing_ter[part["product_id"]] = part["title"]
+            else:
+                fees += value * float(part["ter"])
         else:                          # no series (also "Nezařazeno") or too short a series
             excluded.append({"product_id": part["product_id"], "title": part["title"],
                              "subclass": part["subclass_name"], "value": round(value, 2),
@@ -221,18 +224,23 @@ def project_client(cur, client_id):
 
     # Yearly cost of the covered holdings, weighted by value. The proposal does
     # not name products, so the same cost is used for it.
-    fee = fees / start_value
-    scenarios = {"current": Scenario(np.array([covered.get(series, 0.0) / start_value for series in columns]), fee)}
-    if proposal:
-        target = {}
-        for _, series, weight in proposal:
-            target[series] = target.get(series, 0.0) + float(weight)
-        scenarios["target"] = Scenario(np.array([target.get(series, 0.0) for series in columns]), fee)
+    missing = [{"product_id": product_id, "title": title}
+               for product_id, title in sorted(missing_ter.items(), key=lambda item: (item[1], item[0]))]
+    fee = None if missing else fees / start_value
+    scenarios = {}
+    if fee is not None:
+        scenarios["current"] = Scenario(np.array([covered.get(series, 0.0) / start_value for series in columns]), fee)
+        if proposal:
+            target = {}
+            for _, series, weight in proposal:
+                target[series] = target.get(series, 0.0) + float(weight)
+            scenarios["target"] = Scenario(np.array([target.get(series, 0.0) for series in columns]), fee)
 
-    draws = draw_months(len(months), SIMULATIONS, HORIZON, SEED)       # shared by both scenarios
     cur.execute("DELETE FROM public.rpt_client_projection WHERE client_id = %s", (client_id,))
     cur.execute("DELETE FROM public.rpt_client_projection_info WHERE client_id = %s", (client_id,))
     points = []
+    if scenarios:
+        draws = draw_months(len(months), SIMULATIONS, HORIZON, SEED)   # shared by both scenarios
     for name, scenario in scenarios.items():
         bands = simulate(start_value, returns, scenario, draws)
         points += [(advisor_id, client_id, client_name, name, index, add_months(as_of_date, index),
@@ -244,11 +252,13 @@ def project_client(cur, client_id):
     cur.execute("""INSERT INTO public.rpt_client_projection_info
         (advisor_id, client_id, client_name, currency_code, as_of_date, portfolio_value, start_value,
          covered_share, excluded, horizon_months, simulations, seed, returns_from, returns_to,
-         fee_current, fee_target, has_target, calculated_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())""",
+         fee_current, fee_target, has_target, missing_ter, calculated_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())""",
                 (advisor_id, client_id, client_name, CURRENCY, as_of_date, round(portfolio_value, 2),
                  round(start_value, 2),
                  round(start_value / portfolio_value, 6), json.dumps(excluded, ensure_ascii=False),
-                 HORIZON, SIMULATIONS, SEED, months[0], months[-1], fee, fee if proposal else None, bool(proposal)))
-    return {"status": "ok", "scenarios": list(scenarios), "history_months": len(months),
-            "covered_share": round(start_value / portfolio_value, 6)}
+                 HORIZON, SIMULATIONS, SEED, months[0], months[-1], fee,
+                 fee if proposal and fee is not None else None, bool(proposal),
+                 json.dumps(missing, ensure_ascii=False)))
+    return {"status": "missing_ter" if missing else "ok", "scenarios": list(scenarios),
+            "history_months": len(months), "covered_share": round(start_value / portfolio_value, 6)}

@@ -233,10 +233,23 @@ CREATE TABLE IF NOT EXISTS public.rpt_client_projection_info (
     fee_current     NUMERIC,                -- roční poplatek odečtený v simulaci
     fee_target      NUMERIC,
     has_target      BOOLEAN NOT NULL,
+    missing_ter     JSONB   NOT NULL DEFAULT '[]',
     calculated_at   timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS rpt_client_projection_info_advisor_idx
     ON public.rpt_client_projection_info (advisor_id);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = 'public' AND table_name = 'rpt_client_projection_info'
+                     AND column_name = 'missing_ter') THEN
+        DELETE FROM public.rpt_client_projection;
+        DELETE FROM public.rpt_client_projection_info;
+        ALTER TABLE public.rpt_client_projection_info
+            ADD COLUMN missing_ter JSONB NOT NULL DEFAULT '[]';
+    END IF;
+END $$;
 
 -- Jméno klienta pro přímý přístup z BI (viz Jména pro BI v reporting.sql).
 ALTER TABLE public.rpt_client_projection      ADD COLUMN IF NOT EXISTS client_name TEXT;

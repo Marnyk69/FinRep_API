@@ -134,5 +134,5 @@ def read_projection(client_id: int, db: Session = Depends(get_db)):
     if client.is_active and (result["info"] is None or result["stale"]):
         reason = recalculate(db, client_id)
         result = reporting.get_projection(client_id, db)
-        result["detail"] = reason
+        result["detail"] = reason or result["detail"]
     return result

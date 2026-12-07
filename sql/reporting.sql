@@ -276,6 +276,7 @@ DECLARE t TEXT; p TEXT; c TEXT;
 BEGIN
     FOREACH t IN ARRAY ARRAY['account_product_metrics', 'rpt_portfolio_products',
                              'rpt_portfolio_summary', 'rpt_client_allocation'] LOOP
+        EXECUTE format('ALTER TABLE public.%I ADD COLUMN IF NOT EXISTS twr_gap TEXT', t);
         FOREACH p IN ARRAY ARRAY['1y', '3y', '5y'] LOOP
             FOREACH c IN ARRAY ARRAY['initial_value_' || p, 'net_deposits_' || p, 'income_' || p,
                                      'gain_' || p, 'twr_' || p, 'twr_' || p || '_annualized',
@@ -322,13 +323,15 @@ CREATE TABLE IF NOT EXISTS account_product_issues (
     issue              TEXT    NOT NULL,
     severity           TEXT    GENERATED ALWAYS AS (
                            CASE WHEN issue IN ('artificial_withdrawal', 'flows_before_takeover',
-                                               'income_on_accumulating', 'xirr_not_found')
+                                               'income_on_accumulating', 'xirr_not_found',
+                                               'twr_gap')
                                 THEN 'warning' ELSE 'error' END) STORED,
     detail             TEXT,
     calculated_at      timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT account_product_issues_issue_check CHECK (issue IN (
         'no_data', 'no_valuation', 'missing_rate', 'missing_withdrawal', 'not_calculable',
-        'artificial_withdrawal', 'flows_before_takeover', 'income_on_accumulating', 'xirr_not_found')),
+        'artificial_withdrawal', 'flows_before_takeover', 'income_on_accumulating', 'xirr_not_found',
+        'twr_gap')),
     PRIMARY KEY (account_product_id, currency_code, issue)   -- zároveň index pro kaskádu
 );
 
@@ -345,14 +348,35 @@ BEGIN
             DROP CONSTRAINT account_product_issues_issue_check,
             ADD CONSTRAINT account_product_issues_issue_check CHECK (issue IN (
                 'no_data', 'no_valuation', 'missing_rate', 'missing_withdrawal', 'not_calculable',
-                'artificial_withdrawal', 'flows_before_takeover', 'income_on_accumulating', 'xirr_not_found')),
+                'artificial_withdrawal', 'flows_before_takeover', 'income_on_accumulating', 'xirr_not_found',
+                'twr_gap')),
             ADD COLUMN severity TEXT GENERATED ALWAYS AS (
                 CASE WHEN issue IN ('artificial_withdrawal', 'flows_before_takeover',
-                                    'income_on_accumulating', 'xirr_not_found')
+                                    'income_on_accumulating', 'xirr_not_found', 'twr_gap')
                      THEN 'warning' ELSE 'error' END) STORED,
             ADD COLUMN detail TEXT,
             DROP CONSTRAINT account_product_issues_pkey,
             ADD PRIMARY KEY (account_product_id, currency_code, issue);
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                   WHERE conname = 'account_product_issues_issue_check'
+                     AND conrelid = 'public.account_product_issues'::regclass
+                     AND pg_get_constraintdef(oid) LIKE '%twr_gap%') THEN
+        ALTER TABLE account_product_issues
+            DROP CONSTRAINT account_product_issues_issue_check,
+            ADD CONSTRAINT account_product_issues_issue_check CHECK (issue IN (
+                'no_data', 'no_valuation', 'missing_rate', 'missing_withdrawal', 'not_calculable',
+                'artificial_withdrawal', 'flows_before_takeover', 'income_on_accumulating', 'xirr_not_found',
+                'twr_gap')),
+            DROP COLUMN severity,
+            ADD COLUMN severity TEXT GENERATED ALWAYS AS (
+                CASE WHEN issue IN ('artificial_withdrawal', 'flows_before_takeover',
+                                    'income_on_accumulating', 'xirr_not_found', 'twr_gap')
+                     THEN 'warning' ELSE 'error' END) STORED;
     END IF;
 END $$;
 
